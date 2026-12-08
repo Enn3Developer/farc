@@ -39,8 +39,9 @@
 - [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
 - [x] **`dispack070` / `dispack` (DisPack 0.70)**: filtro disassembler x86 split-stream nativo in Rust (`codecs/dispack.rs`), validato end-to-end su `fg-04.bin`.
 - [ ] **`rz` / `rzs` / `rzw` (Razor)**:
-  - [x] Layer 1 (`codecs/rz.rs`): parser container `"CM(\x05"` (`rzs` + `rzw`), verifica CRC-32 IEEE dei chunk (validata su tutti i 13 chunk di `fg-04.bin` e 282 chunk di `fg-02.bin`), motore **rANS 32-bit 2-way interleaved**, tabella FSM 256 stati (`0x428760`), CDF adattive 14-bit (`0x41b920`) e varint rANS/metadata.
-  - [ ] Layer 2: porting completo del decoder core LZ/ROLZ (`0x4022c0` + init `0x40c650`), pre-filtro x86 (`0x401630`) e deduplicatore (`0x415590`), poi verifica bit-a-bit su `fg-04.bin`, `fg-03.bin` e `fg-02.bin` (100% nativo zero Wine).
+  - [x] Layer 1 (`codecs/rz.rs`): parser container `"CM(\x05"` (`rzs` + `rzw`), verifica CRC-32 IEEE dei chunk (validata su tutti i 13 chunk di `fg-04.bin` e 282 chunk di `fg-02.bin`), directory varint & stream routing (`0x41efd0`, validato su `fg-04` e `fg-02`), motore **rANS 32-bit 2-way interleaved**, tabella FSM 256 stati (`0x428760`), CDF adattive 14-bit (`0x41b920`).
+  - [x] Analisi completata di **Stage 1 Dedup** (`0x415590`, ~50 righe Rust) e **Stage 2 x86/x64 Filter** (`0x401630`, `E8`/`E9`/`0F 8x`/RIP-rel `48/4C 8x 05`, ~60 righe Rust).
+  - [ ] Layer 2 (Stage 3 core): porting del decoder core LZ/ROLZ (`0x4022c0`, 36 siti entropici / ~35 modelli CDF+FSM in 5.535 righe asm SSE2 + init `0x40c650` + tabelle `0x42ce00..0x42ceb0`) — consigliato decompiler (`rizin`/`rz-ghidra` o Ghidra headless) per evitare errori di 1 bit nello stream rANS; poi verifica bit-a-bit su `fg-04.bin`, `fg-03.bin` e `fg-02.bin`.
 - [ ] **`xtool` (`xt` / `xt3`)**: decoder nativo Rust per stream precompressi (zlib/lz4/zstd/oodle via `ooz`).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
@@ -48,10 +49,12 @@
 - [ ] **`lolz` / `magic2`** *(posticipato)*: usare il bridge `farc-cls` (+ Wine) finché gli altri codec nativi non sono completi.
 
 ### Bridge CLS & Repack reali (`farc-cls`)
-- [x] **Fix deadlock 2-pipe in `farc-cls` + primo test reale end-to-end su `fg-04.bin`**: estratti tutti i 9 file + 2 dir (7,71 MiB) con `srep:m3yf` + `dispack070` + `delta` nativi in Rust, `rzs` via `farc-cls`, e verifica CRC-32 (`0x0895171b`) passata al 100%.
-- [ ] **Host CLS nativo (`ClsMain` ABI)**: caricamento dinamico via `libloading` di `cls-*.dll` (Windows) e `cls-*.so`/`.dylib` (Unix) senza overhead di spawn processo.
-- [ ] **Test end-to-end su `fg-03.bin` / `fg-02.bin` / `fg-01.bin`**: estrazione completa (puntando a 100% nativo senza Wine per `fg-04`/`03`/`02` una volta portato `rz`) e verifica MD5/CRC finale (`fitgirl.md5`).
-- [ ] **Cancellazione pulita (`SIGINT` / `SIGTERM`)**: terminare subito eventuali worker figli (anche sotto Wine) e ripulire directory temporanee senza lasciare processi orfani.
+- [x] **Fix deadlock 2-pipe in `farc-cls` + test reali end-to-end su `fg-04.bin` e `fg-03.bin`**:
+  - `fg-04.bin`: 9 file + 2 dir (7,71 MiB) estratti e verificati CRC-32 (`0x0895171b`) al 100%.
+  - `fg-03.bin`: **5.229 file + 151 dir (517,13 MiB)** estratti e verificati CRC-32 (`0x0895171b`) in **9,9 s (52,2 MiB/s)** con `srep:m3yf` + `dispack070` + `delta` nativi in Rust!
+- [x] **Host CLS nativo (`ClsMain` ABI)**: caricamento dinamico via `libloading` di `cls-*.dll` (Windows) e `cls-*.so`/`.dylib` (Unix) senza overhead di spawn processo (`farc-cls/src/cls_host.rs`).
+- [x] **Cancellazione pulita (`SIGINT` / `SIGTERM`)**: handler `ctrlc` + flag atomico cooperativo in `farc-core` e `farc-cls` che termina subito i worker figli/Wine (`child.kill()`) e ripulisce le directory temporanee RAII (exit code `130`).
+- [ ] **Test end-to-end su `fg-02.bin` / `fg-01.bin`**: estrazione completa e verifica MD5/CRC finale (`fitgirl.md5`).
 - [ ] **Archivi cifrati & password**: decifratura header/blocchi FreeArc (AES / Twofish / Serpent) con `--password`, `FARC_PASSWORD` o stdin.
 
 ---
@@ -60,7 +63,8 @@
 
 ### Affidabilità & UX Headless
 - [ ] **Schema JSON/NDJSON versionato (`schema_version: 1`)**: documentare formalmente tutti gli eventi e i payload per launcher/GUI esterni.
-- [ ] **Estrazione selettiva & filtri**: `--filter <glob>`, `--exclude <glob>`, `--overwrite` / `--skip-existing`, preservazione `mtime` e permessi Unix.
+- [x] **Estrazione selettiva & filtri**: `--filter <glob>`, `--exclude <glob>`, `--skip-existing` con fast-skip degli interi solid block non selezionati (`pipeline.rs`).
+- [ ] **Preservazione metadati (`mtime` & permessi Unix)** + `--overwrite`.
 - [ ] **Archivi multi-volume / split**: supporto automatico a sequenze `fg-01.bin`, `fg-02.bin`, ... in un unico comando `farc extract`.
 - [ ] **Fuzzing & test di corruzione**: `cargo-fuzz` su `MemoryBuffer`, `FOOTER_BLOCK`, `DIR_BLOCK`, `delta`, `4x4` e `srep` (zero panic su input malformati).
 

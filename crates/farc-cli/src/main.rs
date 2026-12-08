@@ -2,9 +2,14 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
-use farc_cls::{WorkerOptions, discover_plugins, parse_arc_ini, register_external_codecs};
+use farc_cls::{
+    WorkerOptions, discover_plugins, parse_arc_ini, register_external_codecs,
+    register_native_cls_plugins,
+};
 use farc_core::{
     CRC32_POLY_IEEE, CodecKind, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain,
     OpenOptions, ProgressEvent, SrepCodec, extract_archive, open_archive_with_options,
@@ -102,6 +107,18 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         verify_crc: bool,
 
+        /// Only extract paths matching these glob patterns (repeatable, e.g. --filter "*.dll").
+        #[arg(long = "filter")]
+        filter: Vec<String>,
+
+        /// Exclude paths matching these glob patterns (repeatable, e.g. --exclude "*.bik").
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+
+        /// Skip writing files that already exist on disk with the expected size.
+        #[arg(long)]
+        skip_existing: bool,
+
         /// Inspect and plan the extraction pipeline without writing files.
         #[arg(long)]
         dry_run: bool,
@@ -135,6 +152,7 @@ fn format_bytes(bytes: u64) -> String {
 /// - `1`: I/O or general runtime error
 /// - `3`: corrupted archive or CRC-32 mismatch
 /// - `4`: unsupported or missing codec
+/// - `130`: cancelled by SIGINT / SIGTERM
 fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
     if let Some(farc_err) = err.downcast_ref::<FarcError>() {
         return match farc_err {
@@ -146,6 +164,7 @@ fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
             FarcError::UnsupportedCodec(_) | FarcError::InvalidMethodChain { .. } => {
                 ExitCode::from(4)
             }
+            FarcError::Cancelled => ExitCode::from(130),
             FarcError::Io(_) => ExitCode::from(1),
         };
     }
@@ -171,7 +190,20 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&cancel_flag);
+        let _ = ctrlc::set_handler(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+    }
+
     let mut registry = CodecRegistry::with_builtins();
+
+    // Auto-load native in-process CLS shared libraries (`cls-*.so`/`dylib`/`dll`) if present.
+    if let Some(ref dir) = cli.plugin_dir {
+        register_native_cls_plugins(&mut registry, dir, cli.prefer_external);
+    }
 
     // Auto-load external codecs from --arc-ini or <plugin-dir>/arc.ini if present.
     let ini_path = cli.arc_ini.clone().or_else(|| {
@@ -192,6 +224,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         let worker_opts = WorkerOptions {
             base_dir,
             wine_bin: cli.wine_bin.clone(),
+            cancel: Some(Arc::clone(&cancel_flag)),
         };
         register_external_codecs(&mut registry, configs, &worker_opts, cli.prefer_external);
     }
@@ -327,6 +360,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             threads,
             ram_limit_mb,
             verify_crc,
+            filter,
+            exclude,
+            skip_existing,
             dry_run,
         } => {
             let file = File::open(&archive)?;
@@ -393,6 +429,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 threads: worker_threads,
                 ram_limit_mb,
                 verify_crc: verify_crc && !cli.ignore_crc,
+                include_globs: filter,
+                exclude_globs: exclude,
+                skip_existing,
+                cancel: Some(Arc::clone(&cancel_flag)),
             };
 
             let json_events = cli.json_events;
@@ -405,6 +445,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             "archive": archive,
                             "output": output,
                             "files_extracted": report.files_extracted,
+                            "files_skipped": report.files_skipped,
                             "dirs_created": report.dirs_created,
                             "total_bytes_written": report.total_bytes_written,
                             "elapsed_ms": report.elapsed_ms,
@@ -418,8 +459,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             0.0
                         };
                         println!(
-                            "Extracted {} files ({} dirs, {}) in {} ms ({:.1} MiB/s) -> {}",
+                            "Extracted {} files ({} skipped, {} dirs, {}) in {} ms ({:.1} MiB/s) -> {}",
                             report.files_extracted,
+                            report.files_skipped,
                             report.dirs_created,
                             format_bytes(report.total_bytes_written),
                             report.elapsed_ms,

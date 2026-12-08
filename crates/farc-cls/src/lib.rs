@@ -6,13 +6,16 @@
 //! (native on Windows/Unix, transparent Wine/Proton bridge for `.exe` workers on Linux/macOS)
 //! so `farc-core` stays pure, portable Rust.
 
+pub mod cls_host;
+pub use cls_host::{NativeClsCodec, native_cls_extension};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use farc_core::{CodecDecoder, CodecInfo, CodecKind, CodecRegistry, FarcError, Result as CoreResult};
 use serde::{Deserialize, Serialize};
@@ -56,6 +59,8 @@ pub struct WorkerOptions {
     pub base_dir: PathBuf,
     /// Wine/Proton executable path used on Unix when running `.exe` workers (default: `"wine"`).
     pub wine_bin: PathBuf,
+    /// Optional cooperative cancellation flag (kills child worker processes cleanly when set).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for WorkerOptions {
@@ -63,8 +68,16 @@ impl Default for WorkerOptions {
         Self {
             base_dir: PathBuf::from("."),
             wine_bin: PathBuf::from("wine"),
+            cancel: None,
         }
     }
+}
+
+#[inline]
+fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 /// RAII temporary directory guard ensuring temp files are cleaned up even on errors.
@@ -296,6 +309,16 @@ impl CodecDecoder for ExternalProcessCodec {
                 let mut input_eof = false;
 
                 while !input_eof || pending_in.is_some() {
+                    if is_cancelled(&self.options.cancel) {
+                        drop(in_tx);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdin_handle.join();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(FarcError::Cancelled);
+                    }
+
                     // Always drain any ready output chunks first so stdout never stalls.
                     while let Ok(chunk_res) = out_rx.try_recv() {
                         let chunk = chunk_res?;
@@ -336,10 +359,24 @@ impl CodecDecoder for ExternalProcessCodec {
                 }
                 drop(in_tx);
 
-                while let Ok(chunk_res) = out_rx.recv() {
-                    let chunk = chunk_res?;
-                    output.write_all(&chunk)?;
-                    total_written += chunk.len() as u64;
+                loop {
+                    if is_cancelled(&self.options.cancel) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdin_handle.join();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(FarcError::Cancelled);
+                    }
+                    match out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(chunk_res) => {
+                            let chunk = chunk_res?;
+                            output.write_all(&chunk)?;
+                            total_written += chunk.len() as u64;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
 
                 let _ = stdin_handle.join();
@@ -396,7 +433,7 @@ impl CodecDecoder for ExternalProcessCodec {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
-            let out = cmd.output().map_err(|e| FarcError::CorruptedBlock {
+            let mut child = cmd.spawn().map_err(|e| FarcError::CorruptedBlock {
                 offset: 0,
                 reason: format!(
                     "failed to execute external codec '{}' ({}): {e}",
@@ -405,14 +442,33 @@ impl CodecDecoder for ExternalProcessCodec {
                 ),
             })?;
 
-            if !out.status.success() {
-                let err_msg = String::from_utf8_lossy(&out.stderr);
+            let mut child_stderr = child.stderr.take().unwrap();
+            let stderr_thread = std::thread::spawn(move || {
+                let mut err = String::new();
+                let _ = child_stderr.read_to_string(&mut err);
+                err
+            });
+
+            let status = loop {
+                if is_cancelled(&self.options.cancel) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    return Err(FarcError::Cancelled);
+                }
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+
+            let err_msg = stderr_thread.join().unwrap_or_default();
+            if !status.success() {
                 return Err(FarcError::CorruptedBlock {
                     offset: 0,
                     reason: format!(
-                        "external codec '{}' exited with {}: {}",
+                        "external codec '{}' exited with {status}: {}",
                         self.config.name,
-                        out.status,
                         err_msg.trim()
                     ),
                 });
@@ -445,6 +501,52 @@ pub fn register_external_codecs(
         registered += 1;
     }
     registered
+}
+
+/// Discover and load native in-process CLS shared libraries (`cls-*.so` / `cls-*.dylib` / `cls-*.dll`)
+/// matching the host OS from `plugin_dir`, registering them into `registry`.
+pub fn register_native_cls_plugins(
+    registry: &mut CodecRegistry,
+    plugin_dir: &Path,
+    override_native: bool,
+) -> usize {
+    let entries = match fs::read_dir(plugin_dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let target_ext = native_cls_extension();
+    let mut loaded = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(target_ext));
+        if !ext_ok {
+            continue;
+        }
+        let stem = match path.file_stem().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        let lower = stem.to_ascii_lowercase();
+        let Some(codec_name) = lower.strip_prefix("cls-") else {
+            continue;
+        };
+        if !override_native && registry.get(codec_name).is_ok() {
+            continue;
+        }
+        if let Ok(cls_codec) = NativeClsCodec::load(&path, codec_name.to_string()) {
+            registry.register(Arc::new(cls_codec));
+            loaded += 1;
+        }
+    }
+
+    loaded
 }
 
 /// Discover CLS plugins (`cls-*.dll`, `cls-*.so`, `cls-*_x64.exe`) inside a directory.

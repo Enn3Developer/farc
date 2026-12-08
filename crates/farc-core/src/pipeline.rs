@@ -1,6 +1,8 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -22,15 +24,116 @@ pub struct ExtractOptions {
     pub threads: usize,
     pub ram_limit_mb: Option<u64>,
     pub verify_crc: bool,
+    /// Optional glob patterns; when non-empty, only matching paths are written to disk.
+    pub include_globs: Vec<String>,
+    /// Optional glob patterns to exclude from extraction.
+    pub exclude_globs: Vec<String>,
+    /// Skip writing files that already exist on disk with the expected size.
+    pub skip_existing: bool,
+    /// Optional cooperative cancellation flag (e.g. set by SIGINT/SIGTERM handler).
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self {
+            output_dir: PathBuf::from("."),
+            threads: 1,
+            ram_limit_mb: None,
+            verify_crc: true,
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_existing: false,
+            cancel: None,
+        }
+    }
 }
 
 /// Summary returned after a successful extraction.
 #[derive(Debug, Clone)]
 pub struct ExtractReport {
     pub files_extracted: usize,
+    pub files_skipped: usize,
     pub dirs_created: usize,
     pub total_bytes_written: u64,
     pub elapsed_ms: u64,
+}
+
+#[inline]
+fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Case-insensitive glob matcher supporting `*` (any chars except `/`), `**` (any chars including `/`),
+/// and `?` (single char except `/`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .chars()
+        .collect();
+    let t: Vec<char> = text
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .chars()
+        .collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice(p: &[char], t: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
+        let rest = if p.len() >= 3 && p[2] == '/' {
+            &p[3..]
+        } else {
+            &p[2..]
+        };
+        // `**/` matches zero or more path segments; `**` matches any sequence including `/`.
+        for i in 0..=t.len() {
+            if glob_match_slice(rest, &t[i..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if p[0] == '*' {
+        let rest = &p[1..];
+        for i in 0..=t.len() {
+            if glob_match_slice(rest, &t[i..]) {
+                return true;
+            }
+            if i < t.len() && t[i] == '/' {
+                break;
+            }
+        }
+        return false;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    if (p[0] == '?' && t[0] != '/') || p[0] == t[0] {
+        return glob_match_slice(&p[1..], &t[1..]);
+    }
+    false
+}
+
+fn should_extract_path(path: &str, options: &ExtractOptions) -> bool {
+    let included = options.include_globs.is_empty()
+        || options
+            .include_globs
+            .iter()
+            .any(|g| glob_match(g, path));
+    if !included {
+        return false;
+    }
+    !options
+        .exclude_globs
+        .iter()
+        .any(|g| glob_match(g, path))
 }
 
 /// Create a bounded in-memory pipe pair with a zero-allocation buffer recycling channel.
@@ -190,31 +293,51 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
     bytes_written_so_far: &mut u64,
     start_time: Instant,
     on_event: &mut F,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, usize)> {
     let mut files_extracted = 0usize;
+    let mut files_skipped = 0usize;
     let mut dirs_created = 0usize;
     let mut io_buf = vec![0u8; PIPE_CHUNK_SIZE];
     let mut last_progress = Instant::now();
 
     for entry in files {
+        if is_cancelled(&options.cancel) {
+            return Err(FarcError::Cancelled);
+        }
+
         let dest_path = safe_join(&options.output_dir, &entry.path)?;
+        let selected = should_extract_path(&entry.path, options);
 
         if entry.is_dir {
-            fs::create_dir_all(&dest_path)?;
-            dirs_created += 1;
+            if selected {
+                fs::create_dir_all(&dest_path)?;
+                dirs_created += 1;
+            }
             continue;
         }
 
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let already_exists = selected
+            && options.skip_existing
+            && fs::metadata(&dest_path)
+                .map(|m| m.is_file() && m.len() == entry.size)
+                .unwrap_or(false);
 
-        let file = File::create(&dest_path)?;
-        if entry.size > 0 {
-            let _ = file.set_len(entry.size);
-        }
-        let mut writer = BufWriter::with_capacity(PIPE_CHUNK_SIZE, file);
-        let mut crc_acc: Option<StreamingCrc32> = if options.verify_crc {
+        let write_this_file = selected && !already_exists;
+
+        let mut writer = if write_this_file {
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = File::create(&dest_path)?;
+            if entry.size > 0 {
+                let _ = file.set_len(entry.size);
+            }
+            Some(BufWriter::with_capacity(PIPE_CHUNK_SIZE, file))
+        } else {
+            None
+        };
+
+        let mut crc_acc: Option<StreamingCrc32> = if write_this_file && options.verify_crc {
             hasher.map(Crc32Hasher::streaming)
         } else {
             None
@@ -222,13 +345,18 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
 
         let mut remaining = entry.size;
         while remaining > 0 {
+            if is_cancelled(&options.cancel) {
+                return Err(FarcError::Cancelled);
+            }
             let want = (remaining as usize).min(io_buf.len());
             let n = stream.read(&mut io_buf[..want])?;
             if n == 0 {
                 return Err(FarcError::UnexpectedEof("solid data block stream"));
             }
             let chunk = &io_buf[..n];
-            writer.write_all(chunk)?;
+            if let Some(ref mut w) = writer {
+                w.write_all(chunk)?;
+            }
             if let Some(ref mut acc) = crc_acc {
                 acc.update(chunk);
             }
@@ -248,30 +376,34 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
             }
         }
 
-        writer.flush()?;
+        if let Some(mut w) = writer {
+            w.flush()?;
 
-        let crc_verified = if let Some(acc) = crc_acc {
-            let actual = acc.finalize();
-            if actual != entry.crc32 {
-                return Err(FarcError::CrcMismatch {
-                    expected: entry.crc32,
-                    actual,
-                });
-            }
-            true
+            let crc_verified = if let Some(acc) = crc_acc {
+                let actual = acc.finalize();
+                if actual != entry.crc32 {
+                    return Err(FarcError::CrcMismatch {
+                        expected: entry.crc32,
+                        actual,
+                    });
+                }
+                true
+            } else {
+                false
+            };
+
+            files_extracted += 1;
+            on_event(ProgressEvent::FileExtracted {
+                path: entry.path.clone(),
+                size: entry.size,
+                crc_verified,
+            });
         } else {
-            false
-        };
-
-        files_extracted += 1;
-        on_event(ProgressEvent::FileExtracted {
-            path: entry.path.clone(),
-            size: entry.size,
-            crc_verified,
-        });
+            files_skipped += 1;
+        }
     }
 
-    Ok((files_extracted, dirs_created))
+    Ok((files_extracted, files_skipped, dirs_created))
 }
 
 /// Extract all solid blocks of an already-opened FreeArc archive using a multi-threaded
@@ -292,10 +424,15 @@ where
 
     let hasher = meta.crc_poly.map(Crc32Hasher::from_poly);
     let mut total_files_extracted = 0usize;
+    let mut total_files_skipped = 0usize;
     let mut total_dirs_created = 0usize;
     let mut total_bytes_written = 0u64;
 
     for block in &meta.data_blocks {
+        if is_cancelled(&options.cancel) {
+            return Err(FarcError::Cancelled);
+        }
+
         let block_files: Vec<&FileEntry> = meta
             .files
             .iter()
@@ -306,10 +443,19 @@ where
             continue;
         }
 
+        // Fast skip if no entry in this solid block matches the active include/exclude filters!
+        let any_selected = block_files
+            .iter()
+            .any(|f| should_extract_path(&f.path, options));
+        if !any_selected {
+            total_files_skipped += block_files.iter().filter(|f| !f.is_dir).count();
+            continue;
+        }
+
         // Fast path for directory-only or 0-byte solid blocks (e.g. blk#0 `storing` in repacks).
         if block.comp_size == 0 && block.total_orig_size == 0 {
             let mut empty = io::empty();
-            let (f_cnt, d_cnt) = write_solid_files(
+            let (f_cnt, s_cnt, d_cnt) = write_solid_files(
                 &mut empty,
                 &block_files,
                 options,
@@ -320,6 +466,7 @@ where
                 &mut on_event,
             )?;
             total_files_extracted += f_cnt;
+            total_files_skipped += s_cnt;
             total_dirs_created += d_cnt;
             continue;
         }
@@ -344,13 +491,17 @@ where
         let stage_count = stages.len();
         let (mut first_writer, first_reader) = make_pipe();
 
-        let block_result: Result<(usize, usize)> = std::thread::scope(|scope| {
+        let block_result: Result<(usize, usize, usize)> = std::thread::scope(|scope| {
             // Producer thread: streams exact `block.comp_size` bytes from archive into `first_writer`.
             let comp_size = block.comp_size;
+            let cancel_prod = options.cancel.clone();
             let producer_handle = scope.spawn(move || -> Result<()> {
                 let mut limited = reader_ref.take(comp_size);
                 let mut buf = vec![0u8; PIPE_CHUNK_SIZE];
                 loop {
+                    if is_cancelled(&cancel_prod) {
+                        return Err(FarcError::Cancelled);
+                    }
                     let n = limited.read(&mut buf)?;
                     if n == 0 {
                         break;
@@ -425,8 +576,9 @@ where
             write_res
         });
 
-        let (f_cnt, d_cnt) = block_result?;
+        let (f_cnt, s_cnt, d_cnt) = block_result?;
         total_files_extracted += f_cnt;
+        total_files_skipped += s_cnt;
         total_dirs_created += d_cnt;
     }
 
@@ -438,6 +590,7 @@ where
 
     Ok(ExtractReport {
         files_extracted: total_files_extracted,
+        files_skipped: total_files_skipped,
         dirs_created: total_dirs_created,
         total_bytes_written,
         elapsed_ms,
@@ -539,6 +692,7 @@ mod tests {
             threads: 2,
             ram_limit_mb: None,
             verify_crc: true,
+            ..Default::default()
         };
 
         let mut events = Vec::new();
@@ -563,5 +717,16 @@ mod tests {
             safe_join(root, "sub/file.bin").unwrap(),
             PathBuf::from("/tmp/farc_safe_root/sub/file.bin")
         );
+    }
+
+    #[test]
+    fn glob_matcher_handles_wildcards_and_recursive_paths() {
+        assert!(glob_match("*.dll", "zlibwapi.dll"));
+        assert!(!glob_match("*.dll", "xt/zlibwapi.dll"));
+        assert!(glob_match("**/*.dll", "xt/zlibwapi.dll"));
+        assert!(glob_match("xt3/*", "xt3/xtool.exe"));
+        assert!(glob_match("**/XTOOL.EXE", "xt3/xtool.exe"));
+        assert!(glob_match("file_?.bin", "file_1.bin"));
+        assert!(!glob_match("file_?.bin", "file_10.bin"));
     }
 }

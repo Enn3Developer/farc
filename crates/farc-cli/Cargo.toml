@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+ctrlc.workspace = true
 farc-cls = { path = "../farc-cls" }
 farc-core = { path = "../farc-core" }
 serde.workspace = true

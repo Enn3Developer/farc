@@ -27,4 +27,7 @@ pub enum FarcError {
 
     #[error("unexpected end of input while parsing {0}")]
     UnexpectedEof(&'static str),
+
+    #[error("operation cancelled by signal")]
+    Cancelled,
 }
