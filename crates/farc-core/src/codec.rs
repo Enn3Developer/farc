@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{DeltaCodec, ExeCodec, FourByFourCodec, SrepCodec};
+use crate::codecs::{DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, SrepCodec};
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
 
@@ -198,6 +198,9 @@ impl CodecRegistry {
         registry.register(Arc::new(StoringCodec));
         registry.register(Arc::new(LzmaCodec));
         registry.register(Arc::new(DeltaCodec));
+        let dispack = Arc::new(DisPackCodec);
+        registry.register(dispack.clone());
+        registry.register_alias("dispack", dispack);
         let exe = Arc::new(ExeCodec);
         registry.register(exe.clone());
         registry.register_alias("bcj", exe);

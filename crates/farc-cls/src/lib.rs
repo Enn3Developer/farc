@@ -257,6 +257,20 @@ impl CodecDecoder for ExternalProcessCodec {
                 // so we copy `input -> child_stdin` on the current thread? No, `input` isn't Send
                 // either — buffer in chunks using a background stdout reader thread that returns
                 // chunks via channel so both pipes stay concurrently drained with zero deadlock!
+                let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+                let stdin_handle = scope.spawn(move || -> io::Result<()> {
+                    while let Ok(chunk) = in_rx.recv() {
+                        if let Err(e) = child_stdin.write_all(&chunk) {
+                            if e.kind() == io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                    drop(child_stdin);
+                    Ok(())
+                });
+
                 let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
                 let stdout_handle = scope.spawn(move || {
                     let mut buf = vec![0u8; 256 * 1024];
@@ -278,26 +292,49 @@ impl CodecDecoder for ExternalProcessCodec {
 
                 let mut in_buf = vec![0u8; 256 * 1024];
                 let mut total_written = 0u64;
+                let mut pending_in: Option<Vec<u8>> = None;
+                let mut input_eof = false;
 
-                loop {
+                while !input_eof || pending_in.is_some() {
+                    // Always drain any ready output chunks first so stdout never stalls.
                     while let Ok(chunk_res) = out_rx.try_recv() {
                         let chunk = chunk_res?;
                         output.write_all(&chunk)?;
                         total_written += chunk.len() as u64;
                     }
 
-                    let n = input.read(&mut in_buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    if let Err(e) = child_stdin.write_all(&in_buf[..n]) {
-                        if e.kind() == io::ErrorKind::BrokenPipe {
-                            break;
+                    if pending_in.is_none() && !input_eof {
+                        let n = input.read(&mut in_buf)?;
+                        if n == 0 {
+                            input_eof = true;
+                        } else {
+                            pending_in = Some(in_buf[..n].to_vec());
                         }
-                        return Err(e.into());
+                    }
+
+                    if let Some(chunk) = pending_in.take() {
+                        match in_tx.try_send(chunk) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                                pending_in = Some(returned);
+                                // Wait briefly for downstream output so we never busy-spin or deadlock.
+                                match out_rx.recv_timeout(std::time::Duration::from_millis(2)) {
+                                    Ok(chunk_res) => {
+                                        let out_chunk = chunk_res?;
+                                        output.write_all(&out_chunk)?;
+                                        total_written += out_chunk.len() as u64;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                break;
+                            }
+                        }
                     }
                 }
-                drop(child_stdin);
+                drop(in_tx);
 
                 while let Ok(chunk_res) = out_rx.recv() {
                     let chunk = chunk_res?;
@@ -305,6 +342,7 @@ impl CodecDecoder for ExternalProcessCodec {
                     total_written += chunk.len() as u64;
                 }
 
+                let _ = stdin_handle.join();
                 let _ = stdout_handle.join();
                 let stderr_text = stderr_handle.join().unwrap_or_default();
                 let status = child.wait()?;

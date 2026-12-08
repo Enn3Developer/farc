@@ -37,13 +37,18 @@
 
 ### Codec nativi mancanti
 - [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
+- [x] **`dispack070` / `dispack` (DisPack 0.70)**: filtro disassembler x86 split-stream nativo in Rust (`codecs/dispack.rs`), validato end-to-end su `fg-04.bin`.
+- [ ] **`rz` / `rzs` / `rzw` (Razor)**: reverse-engineering e porting nativo in Rust del decompressor (17,8 KiB di codice x86-64 pulito, 3 funzioni core `0x40ebf0` / `0x40c650` / `0x40e4e0`).
+- [ ] **`xtool` (`xt` / `xt3`)**: decoder nativo Rust per stream precompressi (zlib/lz4/zstd/oodle via `ooz`).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
 - [ ] **`mm` (multimedia) / `ppmd`**: codec FreeArc legacy per massima compatibilità con `.arc` storici.
+- [ ] **`lolz` / `magic2`** *(posticipato)*: usare il bridge `farc-cls` (+ Wine) finché gli altri codec nativi non sono completi.
 
 ### Bridge CLS & Repack reali (`farc-cls`)
+- [x] **Fix deadlock 2-pipe in `farc-cls` + primo test reale end-to-end su `fg-04.bin`**: estratti tutti i 9 file + 2 dir (7,71 MiB) con `srep:m3yf` + `dispack070` + `delta` nativi in Rust, `rzs` via `farc-cls`, e verifica CRC-32 (`0x0895171b`) passata al 100%.
 - [ ] **Host CLS nativo (`ClsMain` ABI)**: caricamento dinamico via `libloading` di `cls-*.dll` (Windows) e `cls-*.so`/`.dylib` (Unix) senza overhead di spawn processo.
-- [ ] **Test end-to-end su `fg-04.bin` / `fg-03.bin` / `fg-02.bin` / `fg-01.bin`**: estrazione completa con worker esterni (`rzs`, `rzw`, `dispack070`, `xtool`, `lolz`/`magic2`) e verifica MD5/CRC finale.
+- [ ] **Test end-to-end su `fg-03.bin` / `fg-02.bin` / `fg-01.bin`**: estrazione completa (puntando a 100% nativo senza Wine per `fg-04`/`03`/`02` una volta portato `rz`) e verifica MD5/CRC finale (`fitgirl.md5`).
 - [ ] **Cancellazione pulita (`SIGINT` / `SIGTERM`)**: terminare subito eventuali worker figli (anche sotto Wine) e ripulire directory temporanee senza lasciare processi orfani.
 - [ ] **Archivi cifrati & password**: decifratura header/blocchi FreeArc (AES / Twofish / Serpent) con `--password`, `FARC_PASSWORD` o stdin.
 
