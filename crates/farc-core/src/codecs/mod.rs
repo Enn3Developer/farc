@@ -2,6 +2,7 @@ pub mod delta;
 pub mod dispack;
 pub mod exe;
 pub mod four_by_four;
+pub mod rz;
 pub mod srep;
 
 pub use delta::DeltaCodec;

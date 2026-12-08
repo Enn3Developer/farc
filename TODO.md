@@ -38,7 +38,9 @@
 ### Codec nativi mancanti
 - [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
 - [x] **`dispack070` / `dispack` (DisPack 0.70)**: filtro disassembler x86 split-stream nativo in Rust (`codecs/dispack.rs`), validato end-to-end su `fg-04.bin`.
-- [ ] **`rz` / `rzs` / `rzw` (Razor)**: reverse-engineering e porting nativo in Rust del decompressor (17,8 KiB di codice x86-64 pulito, 3 funzioni core `0x40ebf0` / `0x40c650` / `0x40e4e0`).
+- [ ] **`rz` / `rzs` / `rzw` (Razor)**:
+  - [x] Layer 1 (`codecs/rz.rs`): parser container `"CM(\x05"` (`rzs` + `rzw`), verifica CRC-32 IEEE dei chunk (validata su tutti i 13 chunk di `fg-04.bin` e 282 chunk di `fg-02.bin`), motore **rANS 32-bit 2-way interleaved**, tabella FSM 256 stati (`0x428760`), CDF adattive 14-bit (`0x41b920`) e varint rANS/metadata.
+  - [ ] Layer 2: porting completo del decoder core LZ/ROLZ (`0x4022c0` + init `0x40c650`), pre-filtro x86 (`0x401630`) e deduplicatore (`0x415590`), poi verifica bit-a-bit su `fg-04.bin`, `fg-03.bin` e `fg-02.bin` (100% nativo zero Wine).
 - [ ] **`xtool` (`xt` / `xt3`)**: decoder nativo Rust per stream precompressi (zlib/lz4/zstd/oodle via `ooz`).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
