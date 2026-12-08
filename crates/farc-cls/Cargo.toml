@@ -1,0 +1,10 @@
+[package]
+name = "farc-cls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+farc-core = { path = "../farc-core" }
+serde.workspace = true
+thiserror.workspace = true

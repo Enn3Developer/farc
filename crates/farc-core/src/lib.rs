@@ -1,0 +1,20 @@
+pub mod codec;
+pub mod codecs;
+pub mod crc;
+pub mod error;
+pub mod events;
+pub mod format;
+pub mod method;
+pub mod pipeline;
+
+pub use codec::{CodecDecoder, CodecInfo, CodecKind, CodecRegistry, LzmaCodec, StoringCodec};
+pub use codecs::{DeltaCodec, FourByFourCodec, SREP_SIGNATURE, SrepCodec};
+pub use crc::{CRC32_POLY_IEEE, CRC32_POLY_REPACK_FG, Crc32Hasher, Crc32Mode, KNOWN_POLYNOMIALS};
+pub use error::{FarcError, Result};
+pub use events::ProgressEvent;
+pub use format::{
+    ARC_MAGIC, ArchiveMetadata, BlockDescriptor, BlockType, DataBlockInfo, FileEntry, MemoryBuffer,
+    OpenOptions, compute_crc32, find_footer_descriptor, open_archive, open_archive_with_options,
+};
+pub use method::{CodecSpec, MethodChain};
+pub use pipeline::{ExtractOptions, ExtractReport, extract_archive};

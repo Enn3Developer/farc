@@ -1,0 +1,433 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use farc_cls::{WorkerOptions, discover_plugins, parse_arc_ini, register_external_codecs};
+use farc_core::{
+    CRC32_POLY_IEEE, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain, OpenOptions,
+    ProgressEvent, extract_archive, open_archive_with_options,
+};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "farc",
+    version,
+    about = "Blazingly fast, headless, cross-platform FreeArc (.arc) unpacker"
+)]
+struct Cli {
+    /// Emit machine-readable JSON output to stdout.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Emit NDJSON progress events to stdout (ideal for launchers/GUIs).
+    #[arg(long, global = true)]
+    json_events: bool,
+
+    /// Directory containing external CLS plugins (cls-*.dll / cls-*.so / cls-*_x64.exe).
+    #[arg(long, env = "FARC_PLUGIN_DIR", global = true)]
+    plugin_dir: Option<PathBuf>,
+
+    /// Path to a FreeArc arc.ini defining [External compressor:*] workers.
+    #[arg(long, env = "FARC_ARC_INI", global = true)]
+    arc_ini: Option<PathBuf>,
+
+    /// Wine/Proton binary used on Linux/macOS to run Windows .exe external workers.
+    #[arg(long, env = "FARC_WINE_BIN", default_value = "wine", global = true)]
+    wine_bin: PathBuf,
+
+    /// Prefer external arc.ini workers over native Rust codecs (default: keep native Rust codecs).
+    #[arg(long, global = true)]
+    prefer_external: bool,
+
+    /// Skip CRC-32 validation on archive control blocks.
+    #[arg(long, global = true)]
+    ignore_crc: bool,
+
+    /// Force a specific reflected CRC-32 polynomial in hex (e.g. 0x0895171b).
+    #[arg(long, global = true)]
+    crc_poly: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Inspect a FreeArc (.arc / .bin) archive footer, control blocks, and solid data blocks.
+    Inspect {
+        /// Path to the .arc / .bin archive file.
+        archive: PathBuf,
+    },
+
+    /// List all files and directories contained in a FreeArc (.arc / .bin) archive.
+    List {
+        /// Path to the .arc / .bin archive file.
+        archive: PathBuf,
+
+        /// Maximum number of entries to print (0 = unlimited).
+        #[arg(short = 'n', long, default_value_t = 0)]
+        limit: usize,
+    },
+
+    /// Parse and validate a FreeArc method chain string (e.g. "xtool+srep:m3f+lolz:dtb1").
+    ParseChain {
+        /// Method chain string as stored in FreeArc headers.
+        chain: String,
+    },
+
+    /// List built-in native codecs and discovered external CLS plugins.
+    Codecs,
+
+    /// Extract a FreeArc archive (headless-ready pipeline).
+    Extract {
+        /// Path to the .arc / .bin archive file.
+        archive: PathBuf,
+
+        /// Destination output directory.
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+
+        /// Maximum worker threads (defaults to available logical CPU cores).
+        #[arg(short = 't', long = "threads")]
+        threads: Option<usize>,
+
+        /// Soft RAM budget in MiB for deduplication/decoding stages (e.g. SREP).
+        #[arg(long = "ram-limit-mb")]
+        ram_limit_mb: Option<u64>,
+
+        /// Verify CRC-32 checksums during extraction.
+        #[arg(long, default_value_t = true)]
+        verify_crc: bool,
+
+        /// Inspect and plan the extraction pipeline without writing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn emit_event(event: &ProgressEvent, json_events: bool) {
+    if json_events {
+        if let Ok(line) = serde_json::to_string(event) {
+            println!("{line}");
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.2} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Standardized headless exit codes for external launchers and scripts:
+/// - `0`: success
+/// - `1`: I/O or general runtime error
+/// - `3`: corrupted archive or CRC-32 mismatch
+/// - `4`: unsupported or missing codec
+fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
+    if let Some(farc_err) = err.downcast_ref::<FarcError>() {
+        return match farc_err {
+            FarcError::CrcMismatch { .. }
+            | FarcError::CorruptedBlock { .. }
+            | FarcError::InvalidSignature
+            | FarcError::FooterNotFound
+            | FarcError::UnexpectedEof(_) => ExitCode::from(3),
+            FarcError::UnsupportedCodec(_) | FarcError::InvalidMethodChain { .. } => {
+                ExitCode::from(4)
+            }
+            FarcError::Io(_) => ExitCode::from(1),
+        };
+    }
+    ExitCode::FAILURE
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .init();
+
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            exit_code_for_error(err.as_ref())
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let mut registry = CodecRegistry::with_builtins();
+
+    // Auto-load external codecs from --arc-ini or <plugin-dir>/arc.ini if present.
+    let ini_path = cli.arc_ini.clone().or_else(|| {
+        cli.plugin_dir
+            .as_ref()
+            .map(|d| d.join("arc.ini"))
+            .filter(|p| p.is_file())
+    });
+
+    if let Some(ref path) = ini_path {
+        let content = std::fs::read_to_string(path)?;
+        let configs = parse_arc_ini(&content)?;
+        let base_dir = cli
+            .plugin_dir
+            .clone()
+            .or_else(|| path.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let worker_opts = WorkerOptions {
+            base_dir,
+            wine_bin: cli.wine_bin.clone(),
+        };
+        register_external_codecs(&mut registry, configs, &worker_opts, cli.prefer_external);
+    }
+    let crc_mode = if cli.ignore_crc {
+        Crc32Mode::Disabled
+    } else if let Some(ref poly_str) = cli.crc_poly {
+        let cleaned = poly_str.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let poly = u32::from_str_radix(cleaned, 16)?;
+        Crc32Mode::Poly(poly)
+    } else {
+        Crc32Mode::Auto
+    };
+    let open_opts = OpenOptions { crc_mode };
+
+    match cli.command {
+        Commands::Inspect { archive } => {
+            let file = File::open(&archive)?;
+            let mut reader = BufReader::with_capacity(256 * 1024, file);
+            let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            } else {
+                let ratio = if meta.total_orig_size > 0 {
+                    (meta.total_comp_size as f64 / meta.total_orig_size as f64) * 100.0
+                } else {
+                    0.0
+                };
+                println!("Archive:      {}", archive.display());
+                println!("Archive size: {} ({} bytes)", format_bytes(meta.archive_size), meta.archive_size);
+                println!("SFX offset:   {:#x}", meta.sfx_size);
+                match meta.crc_poly {
+                    Some(p) if p == CRC32_POLY_IEEE => println!("CRC-32 poly:  {p:#010x} (IEEE 802.3)"),
+                    Some(p) => println!("CRC-32 poly:  {p:#010x} (custom repack)"),
+                    None => println!("CRC-32 poly:  disabled"),
+                }
+                println!("Locked:       {}", meta.locked);
+                println!("Files:        {}", meta.total_files);
+                println!(
+                    "Uncompressed: {} -> Compressed: {} ({:.2}%)",
+                    format_bytes(meta.total_orig_size),
+                    format_bytes(meta.total_comp_size),
+                    ratio
+                );
+                println!("Control blocks ({}):", meta.control_blocks.len());
+                for b in &meta.control_blocks {
+                    println!(
+                        "  - {:?} @ {:#x} | {} -> {} | {}",
+                        b.block_type,
+                        b.offset,
+                        format_bytes(b.comp_size),
+                        format_bytes(b.orig_size),
+                        b.compressor
+                    );
+                }
+                println!("Solid data blocks ({}):", meta.data_blocks.len());
+                for b in &meta.data_blocks {
+                    println!(
+                        "  - #{:<3} @ {:#x} | {} files | {} -> {} | {}",
+                        b.index,
+                        b.offset,
+                        b.file_count,
+                        format_bytes(b.comp_size),
+                        format_bytes(b.total_orig_size),
+                        b.compressor
+                    );
+                }
+            }
+        }
+
+        Commands::List { archive, limit } => {
+            let file = File::open(&archive)?;
+            let mut reader = BufReader::with_capacity(256 * 1024, file);
+            let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+
+            let entries = if limit > 0 && limit < meta.files.len() {
+                &meta.files[..limit]
+            } else {
+                &meta.files[..]
+            };
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(entries)?);
+            } else {
+                for f in entries {
+                    let kind = if f.is_dir { "D" } else { "F" };
+                    println!(
+                        "{kind} {:>12}  {:08x}  blk#{:<3}  {}",
+                        f.size, f.crc32, f.data_block_index, f.path
+                    );
+                }
+                if limit > 0 && limit < meta.files.len() {
+                    println!("... ({} more entries omitted)", meta.files.len() - limit);
+                }
+            }
+        }
+
+        Commands::ParseChain { chain } => {
+            let parsed = MethodChain::parse(&chain)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&parsed)?);
+            } else {
+                println!("Compression order:   {parsed}");
+                let decomp: Vec<String> = parsed
+                    .decompression_order()
+                    .map(ToString::to_string)
+                    .collect();
+                println!("Decompression order: {}", decomp.join(" -> "));
+            }
+        }
+
+        Commands::Codecs => {
+            let mut codecs = registry.list();
+            if let Some(ref dir) = cli.plugin_dir {
+                codecs.extend(discover_plugins(dir)?);
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&codecs)?);
+            } else {
+                for codec in &codecs {
+                    println!(
+                        "{:<12} [{:?}] {} (available: {})",
+                        codec.name, codec.kind, codec.description, codec.available
+                    );
+                }
+            }
+        }
+
+        Commands::Extract {
+            archive,
+            output,
+            threads,
+            ram_limit_mb,
+            verify_crc,
+            dry_run,
+        } => {
+            let file = File::open(&archive)?;
+            let mut reader = BufReader::with_capacity(256 * 1024, file);
+            let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+
+            let worker_threads = threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+
+            emit_event(
+                &ProgressEvent::ArchiveOpened {
+                    path: archive.display().to_string(),
+                    archive_size: meta.archive_size,
+                    block_count: meta.data_blocks.len(),
+                },
+                cli.json_events,
+            );
+
+            if dry_run {
+                if cli.json {
+                    let plan = serde_json::json!({
+                        "archive": archive,
+                        "output": output,
+                        "threads": worker_threads,
+                        "ram_limit_mb": ram_limit_mb,
+                        "verify_crc": verify_crc,
+                        "dry_run": true,
+                        "data_blocks": meta.data_blocks,
+                        "total_files": meta.total_files,
+                        "total_orig_size": meta.total_orig_size,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else if !cli.json_events {
+                    println!(
+                        "Dry run OK: {} -> {} ({} files, {} solid blocks, {} threads, verify_crc={})",
+                        archive.display(),
+                        output.display(),
+                        meta.total_files,
+                        meta.data_blocks.len(),
+                        worker_threads,
+                        verify_crc
+                    );
+                }
+                return Ok(());
+            }
+
+            let extract_opts = ExtractOptions {
+                output_dir: output.clone(),
+                threads: worker_threads,
+                ram_limit_mb,
+                verify_crc: verify_crc && !cli.ignore_crc,
+            };
+
+            let json_events = cli.json_events;
+            match extract_archive(&mut reader, &meta, &registry, &extract_opts, |ev| {
+                emit_event(&ev, json_events);
+            }) {
+                Ok(report) => {
+                    if cli.json {
+                        let summary = serde_json::json!({
+                            "archive": archive,
+                            "output": output,
+                            "files_extracted": report.files_extracted,
+                            "dirs_created": report.dirs_created,
+                            "total_bytes_written": report.total_bytes_written,
+                            "elapsed_ms": report.elapsed_ms,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                    } else if !cli.json_events {
+                        let mb_s = if report.elapsed_ms > 0 {
+                            (report.total_bytes_written as f64 / (1024.0 * 1024.0))
+                                / (report.elapsed_ms as f64 / 1000.0)
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "Extracted {} files ({} dirs, {}) in {} ms ({:.1} MiB/s) -> {}",
+                            report.files_extracted,
+                            report.dirs_created,
+                            format_bytes(report.total_bytes_written),
+                            report.elapsed_ms,
+                            mb_s,
+                            output.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    emit_event(
+                        &ProgressEvent::Failed {
+                            error: err.to_string(),
+                        },
+                        cli.json_events,
+                    );
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
