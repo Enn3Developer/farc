@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use farc_cls::{WorkerOptions, discover_plugins, parse_arc_ini, register_external_codecs};
 use farc_core::{
-    CRC32_POLY_IEEE, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain, OpenOptions,
-    ProgressEvent, extract_archive, open_archive_with_options,
+    CRC32_POLY_IEEE, CodecKind, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain,
+    OpenOptions, ProgressEvent, SrepCodec, extract_archive, open_archive_with_options,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -374,6 +374,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 return Ok(());
+            }
+
+            if let Some(limit_mb) = ram_limit_mb {
+                let is_native_srep = registry
+                    .get("srep")
+                    .map(|c| c.info().kind == CodecKind::Native)
+                    .unwrap_or(true);
+                if is_native_srep {
+                    registry.register(std::sync::Arc::new(SrepCodec::with_ram_limit_mb(Some(
+                        limit_mb,
+                    ))));
+                }
             }
 
             let extract_opts = ExtractOptions {

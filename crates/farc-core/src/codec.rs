@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{DeltaCodec, FourByFourCodec, SrepCodec};
+use crate::codecs::{DeltaCodec, ExeCodec, FourByFourCodec, SrepCodec};
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
 
@@ -198,7 +198,10 @@ impl CodecRegistry {
         registry.register(Arc::new(StoringCodec));
         registry.register(Arc::new(LzmaCodec));
         registry.register(Arc::new(DeltaCodec));
-        registry.register(Arc::new(SrepCodec));
+        let exe = Arc::new(ExeCodec);
+        registry.register(exe.clone());
+        registry.register_alias("bcj", exe);
+        registry.register(Arc::new(SrepCodec::new()));
         let weak_map = Arc::downgrade(&registry.codecs);
         registry.register(Arc::new(FourByFourCodec::new(weak_map)));
         registry
@@ -214,6 +217,13 @@ impl CodecRegistry {
             .write()
             .unwrap()
             .insert(info.name.to_lowercase(), codec);
+    }
+
+    pub fn register_alias(&mut self, alias: &str, codec: Arc<dyn CodecDecoder>) {
+        self.codecs
+            .write()
+            .unwrap()
+            .insert(alias.to_lowercase(), codec);
     }
 
     pub fn get(&self, name: &str) -> Result<Arc<dyn CodecDecoder>> {

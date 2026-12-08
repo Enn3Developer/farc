@@ -80,4 +80,11 @@ fn main() {
         let mut sink = std::io::sink();
         std::hint::black_box(srep.decode(&mut input, &mut sink, &[], None).unwrap());
     });
+
+    let exe = registry.get("exe").unwrap();
+    bench_mib_s("exe (x86 BCJ) decode", buf_64m.len(), || {
+        let mut input = Cursor::new(buf_64m.as_slice());
+        let mut sink = std::io::sink();
+        std::hint::black_box(exe.decode(&mut input, &mut sink, &[], None).unwrap());
+    });
 }

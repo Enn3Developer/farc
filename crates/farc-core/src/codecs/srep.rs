@@ -1,6 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind};
 use crate::error::{FarcError, Result};
@@ -13,21 +16,100 @@ const _SREP_FORMAT_VERSION2: u32 = 2; // IO-LZ, unrounded matches
 const SREP_FORMAT_VERSION3: u32 = 3; // Future-LZ (e.g. `srep:m3f` / `srep:m3yf`)
 const SREP_FORMAT_VERSION4: u32 = 4; // Index-LZ (requires seekable footer)
 
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary spillover file automatically deleted on drop.
+struct SpillFile {
+    path: PathBuf,
+    file: File,
+    len: u64,
+}
+
+impl SpillFile {
+    fn create() -> Result<Self> {
+        let id = SPILL_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "farc_srep_spill_{}_{}.tmp",
+            std::process::id(),
+            id
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        Ok(Self { path, file, len: 0 })
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<u64> {
+        let offset = self.len;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(data)?;
+        self.len += data.len() as u64;
+        Ok(offset)
+    }
+
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(dst)?;
+        Ok(())
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Native Rust streaming decoder for Bulat Ziganshin's **SREP** (SuperREP).
 ///
 /// Supports:
 /// - **Future-LZ (v3, `srep:m3f` / `srep:m3yf`)**: 100% streaming with in-RAM priority queue of
-///   future matches, zero temporary files on disk.
-/// - **IO-LZ (v1 & v2)**: in-memory history window with fast doubling LZ77 match copy.
-pub struct SrepCodec;
+///   future matches, zero temporary files on disk by default, and automatic RAII disk spillover
+///   when `ram_limit_bytes` is exceeded.
+/// - **IO-LZ (v1 & v2)**: history window with fast doubling LZ77 match copy and optional disk
+///   spillover under `ram_limit_bytes`.
+#[derive(Debug, Clone, Default)]
+pub struct SrepCodec {
+    ram_limit_bytes: Option<u64>,
+}
+
+impl SrepCodec {
+    pub fn new() -> Self {
+        Self {
+            ram_limit_bytes: None,
+        }
+    }
+
+    pub fn with_ram_limit_mb(ram_limit_mb: Option<u64>) -> Self {
+        Self {
+            ram_limit_bytes: ram_limit_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        }
+    }
+
+    pub fn with_ram_limit_bytes(ram_limit_bytes: Option<u64>) -> Self {
+        Self { ram_limit_bytes }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum SavedMatch {
+    /// Intra-block match: source bytes live inside the current block's `out_buf`.
+    IntraBlock,
+    /// Cross-block match held in RAM.
+    InRam(Vec<u8>),
+    /// Cross-block match spilled to the temporary spillover file.
+    Spilled { offset: u64 },
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct FutureMatch {
     dest: u64,
     src: u64,
     len: usize,
-    /// Saved match bytes for matches originating in an earlier block (`None` = intra-block).
-    saved: Option<Vec<u8>>,
+    saved: SavedMatch,
 }
 
 impl Ord for FutureMatch {
@@ -43,6 +125,68 @@ impl Ord for FutureMatch {
 impl PartialOrd for FutureMatch {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// History buffer for IO-LZ v1/v2 that keeps up to `ram_limit` bytes in RAM
+/// and spills overflow blocks to an RAII temp file.
+struct IoHistory {
+    ram: Vec<u8>,
+    spill: Option<SpillFile>,
+    ram_limit: Option<u64>,
+    total_len: u64,
+}
+
+impl IoHistory {
+    fn new(ram_limit: Option<u64>) -> Self {
+        Self {
+            ram: Vec::new(),
+            spill: None,
+            ram_limit,
+            total_len: 0,
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        let can_fit_ram = self
+            .ram_limit
+            .map(|lim| (self.ram.len() as u64).saturating_add(data.len() as u64) <= lim)
+            .unwrap_or(true);
+
+        if self.spill.is_none() && can_fit_ram {
+            self.ram.extend_from_slice(data);
+        } else {
+            let spill = match self.spill.as_mut() {
+                Some(s) => s,
+                None => self.spill.insert(SpillFile::create()?),
+            };
+            spill.append(data)?;
+        }
+        self.total_len += data.len() as u64;
+        Ok(())
+    }
+
+    fn read_range(&mut self, start: u64, dst: &mut [u8]) -> Result<()> {
+        let ram_len = self.ram.len() as u64;
+        let mut cur = start;
+        let mut out_off = 0usize;
+
+        if cur < ram_len {
+            let take = ((ram_len - cur) as usize).min(dst.len());
+            let s = cur as usize;
+            dst[..take].copy_from_slice(&self.ram[s..s + take]);
+            cur += take as u64;
+            out_off += take;
+        }
+
+        if out_off < dst.len() {
+            let spill = self.spill.as_mut().ok_or_else(|| FarcError::CorruptedBlock {
+                offset: cur,
+                reason: "SREP IO-LZ history out of bounds".to_string(),
+            })?;
+            spill.read_at(cur - ram_len, &mut dst[out_off..])?;
+        }
+        Ok(())
     }
 }
 
@@ -193,7 +337,9 @@ impl CodecDecoder for SrepCodec {
 
         let mut total_written = 0u64;
         let mut future_heap: BinaryHeap<FutureMatch> = BinaryHeap::new();
-        let mut io_history: Vec<u8> = Vec::new();
+        let mut future_ram_used: u64 = 0;
+        let mut future_spill: Option<SpillFile> = None;
+        let mut io_history = IoHistory::new(self.ram_limit_bytes);
         let mut hash_discard = vec![0u8; hash_size];
         let mut stat_raw: Vec<u8> = Vec::new();
         let mut lit_buf: Vec<u8> = Vec::new();
@@ -270,7 +416,7 @@ impl CodecDecoder for SrepCodec {
                             dest,
                             src,
                             len,
-                            saved: None,
+                            saved: SavedMatch::IntraBlock,
                         });
                     }
                     block_pos = src;
@@ -308,11 +454,24 @@ impl CodecDecoder for SrepCodec {
                     in_pos += lit_len;
                     out_pos += lit_len;
 
-                    if let Some(saved_bytes) = m.saved {
-                        out_buf[out_pos..out_pos + m.len].copy_from_slice(&saved_bytes);
-                    } else {
-                        let local_src = (m.src - block_start) as usize;
-                        copy_lz_within(&mut out_buf, local_src, out_pos, m.len);
+                    match m.saved {
+                        SavedMatch::IntraBlock => {
+                            let local_src = (m.src - block_start) as usize;
+                            copy_lz_within(&mut out_buf, local_src, out_pos, m.len);
+                        }
+                        SavedMatch::InRam(saved_bytes) => {
+                            future_ram_used = future_ram_used.saturating_sub(saved_bytes.len() as u64);
+                            out_buf[out_pos..out_pos + m.len].copy_from_slice(&saved_bytes);
+                        }
+                        SavedMatch::Spilled { offset } => {
+                            let spill = future_spill.as_mut().ok_or_else(|| {
+                                FarcError::CorruptedBlock {
+                                    offset: cur_abs,
+                                    reason: "SREP spillover file missing".to_string(),
+                                }
+                            })?;
+                            spill.read_at(offset, &mut out_buf[out_pos..out_pos + m.len])?;
+                        }
                     }
                     out_pos += m.len;
                 }
@@ -330,7 +489,8 @@ impl CodecDecoder for SrepCodec {
                 }
                 out_buf[out_pos..].copy_from_slice(&lit_buf[in_pos..]);
 
-                // Pass 3: save match bytes for matches destined for future blocks (dest >= block_end).
+                // Pass 3: save match bytes for matches destined for future blocks (dest >= block_end),
+                // spilling transparently to disk if `ram_limit_bytes` would be exceeded.
                 let mut cursor = 0usize;
                 let mut block_pos = block_start;
                 while stats.len().saturating_sub(cursor) >= stats_per_match {
@@ -344,12 +504,29 @@ impl CodecDecoder for SrepCodec {
                     );
                     if dest >= block_end {
                         let local_src = (src - block_start) as usize;
-                        let saved = out_buf[local_src..local_src + len].to_vec();
+                        let match_slice = &out_buf[local_src..local_src + len];
+                        let fits_ram = self
+                            .ram_limit_bytes
+                            .map(|lim| future_ram_used.saturating_add(len as u64) <= lim)
+                            .unwrap_or(true);
+
+                        let saved = if fits_ram {
+                            future_ram_used += len as u64;
+                            SavedMatch::InRam(match_slice.to_vec())
+                        } else {
+                            let spill = match future_spill.as_mut() {
+                                Some(s) => s,
+                                None => future_spill.insert(SpillFile::create()?),
+                            };
+                            let offset = spill.append(match_slice)?;
+                            SavedMatch::Spilled { offset }
+                        };
+
                         future_heap.push(FutureMatch {
                             dest,
                             src,
                             len,
-                            saved: Some(saved),
+                            saved,
                         });
                     }
                     block_pos = src;
@@ -388,12 +565,11 @@ impl CodecDecoder for SrepCodec {
                     in_pos += lit_len;
                     out_pos += lit_len;
 
-                    // Copy part from previous blocks (stored in io_history).
+                    // Copy part from previous blocks (stored in RAM or spilled to disk).
                     if src < block_start {
                         let from_hist = (len as u64).min(block_start - src) as usize;
-                        let s = src as usize;
-                        out_buf[out_pos..out_pos + from_hist]
-                            .copy_from_slice(&io_history[s..s + from_hist]);
+                        io_history
+                            .read_range(src, &mut out_buf[out_pos..out_pos + from_hist])?;
                         out_pos += from_hist;
                         src += from_hist as u64;
                         len -= from_hist;
@@ -418,7 +594,7 @@ impl CodecDecoder for SrepCodec {
                     });
                 }
                 out_buf[out_pos..].copy_from_slice(&lit_buf[in_pos..]);
-                io_history.extend_from_slice(&out_buf);
+                io_history.append(&out_buf)?;
                 output.write_all(&out_buf)?;
             }
 
@@ -435,52 +611,64 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn decodes_srep_future_lz_cross_block_match() {
-        // Construct a valid 2-block SREP v3 (Future-LZ, no block hash, base_len = 16) stream:
+    fn build_two_block_future_lz_stream() -> (Vec<u8>, Vec<u8>) {
         // Block 0 (32 bytes): "AAAABBBBCCCCDDDD1111222233334444"
-        //   Contains a future match at src=0, len=16 -> dest=40 (inside Block 1!)
-        // Block 1 (32 bytes): "xxxxxxxx" (8 literals) + match("AAAABBBBCCCCDDDD", 16) + "yyyyyyyy" (8 literals)
+        //   Future match at src=0, len=16 -> dest=40 (inside Block 1)
+        // Block 1 (32 bytes): "xxxxxxxx" + match("AAAABBBBCCCCDDDD", 16) + "yyyyyyyy"
         let blk0_orig = b"AAAABBBBCCCCDDDD1111222233334444";
         let blk1_orig = b"xxxxxxxxAAAABBBBCCCCDDDDyyyyyyyy";
 
         let mut stream = Vec::new();
-        // Archive header (4 * u32): [0x26051972, SREP_SIGNATURE, version=3 (hash_num=0), base_len=16]
         stream.extend_from_slice(&0x2605_1972u32.to_le_bytes());
         stream.extend_from_slice(&SREP_SIGNATURE.to_le_bytes());
         stream.extend_from_slice(&SREP_FORMAT_VERSION3.to_le_bytes());
         stream.extend_from_slice(&16u32.to_le_bytes());
 
-        // Block 0: 1 match stat (4 * u32 = 16 bytes): lit_len=0, offset_lo=40, offset_hi=0, len_minus_L=0
         let stat0: [u32; 4] = [0, 40, 0, 0];
-        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes()); // datasize = 32
-        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes()); // origsize = 32
-        stream.extend_from_slice(&16u32.to_le_bytes()); // statsize = 16
+        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&16u32.to_le_bytes());
         for w in stat0 {
             stream.extend_from_slice(&w.to_le_bytes());
         }
         stream.extend_from_slice(blk0_orig);
 
-        // Block 1: 0 stats, 16 literal bytes ("xxxxxxxxyyyyyyyy"), origsize = 32
         let blk1_lits = b"xxxxxxxxyyyyyyyy";
-        stream.extend_from_slice(&(blk1_lits.len() as u32).to_le_bytes()); // datasize = 16
-        stream.extend_from_slice(&(blk1_orig.len() as u32).to_le_bytes()); // origsize = 32
-        stream.extend_from_slice(&0u32.to_le_bytes()); // statsize = 0
+        stream.extend_from_slice(&(blk1_lits.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(blk1_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
         stream.extend_from_slice(blk1_lits);
 
-        // EOF marker (two zero u32 words)
         stream.extend_from_slice(&0u32.to_le_bytes());
         stream.extend_from_slice(&0u32.to_le_bytes());
-
-        let codec = SrepCodec;
-        let mut input = Cursor::new(stream);
-        let mut output = Vec::new();
-        let written = codec.decode(&mut input, &mut output, &[], None).unwrap();
 
         let mut expected = Vec::new();
         expected.extend_from_slice(blk0_orig);
         expected.extend_from_slice(blk1_orig);
+        (stream, expected)
+    }
 
+    #[test]
+    fn decodes_srep_future_lz_cross_block_match() {
+        let (stream, expected) = build_two_block_future_lz_stream();
+        let codec = SrepCodec::new();
+        let mut output = Vec::new();
+        let written = codec
+            .decode(&mut Cursor::new(&stream), &mut output, &[], None)
+            .unwrap();
+        assert_eq!(written, expected.len() as u64);
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn decodes_srep_future_lz_with_disk_spillover() {
+        let (stream, expected) = build_two_block_future_lz_stream();
+        // 4-byte RAM limit forces the 16-byte cross-block match onto the RAII spillover file.
+        let codec = SrepCodec::with_ram_limit_bytes(Some(4));
+        let mut output = Vec::new();
+        let written = codec
+            .decode(&mut Cursor::new(&stream), &mut output, &[], None)
+            .unwrap();
         assert_eq!(written, expected.len() as u64);
         assert_eq!(output, expected);
     }

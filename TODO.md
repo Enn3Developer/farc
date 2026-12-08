@@ -28,14 +28,15 @@
 ## Traguardo 2 (`v0.2.0`) — Estrazione repack completa & Performance Tuning
 
 ### Ottimizzazioni prestazioni
-- [ ] **CRC-32 custom slice-by-8**: accelerare i polinomi custom (es. `0x0895171B`) da 1-byte/iter a slice-by-8 (~4–6× più veloce sui file multi-GB).
-- [ ] **SREP RAM limiter & spillover su disco (`--ram-limit-mb`)**: gestire archivi >32 GiB con budget RAM configurabile + `mmap`/VM-file opzionale (come `VIRTUAL_MEMORY_MANAGER` in SREP) e supporto **Index-LZ v4**.
-- [ ] **SREP block hash verification**: verificare opzionalmente i checksum di blocco SREP (VMAC / Blake2 / MD5).
+- [x] **CRC-32 custom slice-by-8**: accelerati i polinomi custom (es. `0x0895171B`) con tabella slice-by-8 condivisa via `Arc` (`584 MiB/s -> 2.637 MiB/s`, **4.5× più veloce**).
+- [x] **SREP RAM limiter & spillover su disco (`--ram-limit-mb`)**: budget RAM configurabile con spillover automatico su file temporaneo RAII sia per Future-LZ v3 che per IO-LZ v1/v2.
+- [x] **Pool di buffer riusabili nella pipeline**: `PipeWriter`/`PipeReader` riciclano i chunk da 256 KiB tramite canale di ritorno (zero allocazioni per chunk a regime).
+- [ ] **SREP Index-LZ v4 & block hash verification**: supporto al formato seekable v4 e verifica opzionale dei checksum di blocco SREP (VMAC / Blake2 / MD5).
 - [ ] **LZMA1/LZMA2 nativo ad alte prestazioni**: valutare decoder C/SIMD opzionale (feature flag `fast-lzma` via `liblzma` / `lzma-rust2`) per velocizzare ulteriormente i blocchi LZMA grandi.
-- [ ] **I/O asincrono / thread writer dedicato**: separare scrittura su SSD e calcolo CRC-32 in thread separati con pool di buffer riusabili (zero allocazioni per chunk).
+- [ ] **Thread writer dedicato / I/O asincrono**: separare scrittura su SSD e calcolo CRC-32 in thread separati per sovrapporre CPU e NVMe sui file giganti.
 
 ### Codec nativi mancanti
-- [ ] **`exe` (BCJ/x86 filter)**: filtro eseguibili x86 (`0xE8`/`0xE9`) nativo in Rust.
+- [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
 - [ ] **`mm` (multimedia) / `ppmd`**: codec FreeArc legacy per massima compatibilità con `.arc` storici.

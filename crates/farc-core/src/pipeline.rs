@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use crate::codec::CodecRegistry;
-use crate::crc::Crc32Hasher;
+use crate::crc::{Crc32Hasher, StreamingCrc32};
 use crate::error::{FarcError, Result};
 use crate::events::ProgressEvent;
 use crate::format::{ArchiveMetadata, FileEntry};
@@ -33,23 +33,47 @@ pub struct ExtractReport {
     pub elapsed_ms: u64,
 }
 
-/// Bounded in-memory pipe writer sending chunks to the next pipeline stage thread.
+/// Create a bounded in-memory pipe pair with a zero-allocation buffer recycling channel.
+fn make_pipe() -> (PipeWriter, PipeReader) {
+    let (data_tx, data_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND + 2);
+    (
+        PipeWriter::new(data_tx, recycle_rx),
+        PipeReader::new(data_rx, recycle_tx),
+    )
+}
+
+/// Bounded in-memory pipe writer sending chunks to the next pipeline stage thread,
+/// reusing returned buffers from downstream to avoid per-chunk heap allocations.
 struct PipeWriter {
     tx: SyncSender<Vec<u8>>,
+    recycle_rx: Receiver<Vec<u8>>,
     buf: Vec<u8>,
 }
 
 impl PipeWriter {
-    fn new(tx: SyncSender<Vec<u8>>) -> Self {
+    fn new(tx: SyncSender<Vec<u8>>, recycle_rx: Receiver<Vec<u8>>) -> Self {
         Self {
             tx,
+            recycle_rx,
             buf: Vec::with_capacity(PIPE_CHUNK_SIZE),
+        }
+    }
+
+    fn take_reusable_buf(&self) -> Vec<u8> {
+        match self.recycle_rx.try_recv() {
+            Ok(mut b) => {
+                b.clear();
+                b
+            }
+            Err(_) => Vec::with_capacity(PIPE_CHUNK_SIZE),
         }
     }
 
     fn flush_chunk(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
-            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(PIPE_CHUNK_SIZE));
+            let next_buf = self.take_reusable_buf();
+            let chunk = std::mem::replace(&mut self.buf, next_buf);
             self.tx
                 .send(chunk)
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream stage closed"))?;
@@ -84,19 +108,29 @@ impl Drop for PipeWriter {
     }
 }
 
-/// Bounded in-memory pipe reader consuming chunks from the previous pipeline stage thread.
+/// Bounded in-memory pipe reader consuming chunks from the previous pipeline stage thread
+/// and returning spent buffers back to the producer's pool.
 struct PipeReader {
     rx: Receiver<Vec<u8>>,
+    recycle_tx: SyncSender<Vec<u8>>,
     current: Vec<u8>,
     pos: usize,
 }
 
 impl PipeReader {
-    fn new(rx: Receiver<Vec<u8>>) -> Self {
+    fn new(rx: Receiver<Vec<u8>>, recycle_tx: SyncSender<Vec<u8>>) -> Self {
         Self {
             rx,
+            recycle_tx,
             current: Vec::new(),
             pos: 0,
+        }
+    }
+
+    fn recycle_current(&mut self) {
+        if self.current.capacity() >= PIPE_CHUNK_SIZE {
+            let spent = std::mem::take(&mut self.current);
+            let _ = self.recycle_tx.try_send(spent);
         }
     }
 }
@@ -104,6 +138,7 @@ impl PipeReader {
 impl Read for PipeReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.current.len() {
+            self.recycle_current();
             match self.rx.recv() {
                 Ok(chunk) => {
                     self.current = chunk;
@@ -117,6 +152,12 @@ impl Read for PipeReader {
         out[..take].copy_from_slice(&self.current[self.pos..self.pos + take]);
         self.pos += take;
         Ok(take)
+    }
+}
+
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        self.recycle_current();
     }
 }
 
@@ -136,44 +177,6 @@ fn safe_join(root: &Path, archive_path: &str) -> Result<PathBuf> {
         }
     }
     Ok(out)
-}
-
-/// Streaming CRC-32 accumulator supporting both IEEE (`crc32fast`) and custom polynomials.
-enum StreamingCrc {
-    Ieee(crc32fast::Hasher),
-    Table { table: Box<[u32; 256]>, state: u32 },
-}
-
-impl StreamingCrc {
-    fn new(hasher: &Crc32Hasher) -> Self {
-        match hasher {
-            Crc32Hasher::Ieee => Self::Ieee(crc32fast::Hasher::new()),
-            Crc32Hasher::Table { table, .. } => Self::Table {
-                table: table.clone(),
-                state: 0xFFFF_FFFF,
-            },
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        match self {
-            Self::Ieee(h) => h.update(data),
-            Self::Table { table, state } => {
-                let mut crc = *state;
-                for &b in data {
-                    crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-                }
-                *state = crc;
-            }
-        }
-    }
-
-    fn finalize(self) -> u32 {
-        match self {
-            Self::Ieee(h) => h.finalize(),
-            Self::Table { state, .. } => state ^ 0xFFFF_FFFF,
-        }
-    }
 }
 
 /// Consumes a decompressed solid-block stream and slices it into individual files on disk,
@@ -211,8 +214,8 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
             let _ = file.set_len(entry.size);
         }
         let mut writer = BufWriter::with_capacity(PIPE_CHUNK_SIZE, file);
-        let mut crc_acc = if options.verify_crc {
-            hasher.map(StreamingCrc::new)
+        let mut crc_acc: Option<StreamingCrc32> = if options.verify_crc {
+            hasher.map(Crc32Hasher::streaming)
         } else {
             None
         };
@@ -336,16 +339,15 @@ where
         reader.seek(SeekFrom::Start(block.offset))?;
         let reader_ref: &mut R = &mut *reader;
 
-        // Build a multi-threaded in-RAM streaming pipeline:
+        // Build a multi-threaded in-RAM streaming pipeline with pooled chunk buffers:
         //   [archive reader] -> stage 0 -> stage 1 -> ... -> [SolidFileWriter]
         let stage_count = stages.len();
-        let (first_tx, first_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND);
+        let (mut first_writer, first_reader) = make_pipe();
 
         let block_result: Result<(usize, usize)> = std::thread::scope(|scope| {
-            // Producer thread: streams exact `block.comp_size` bytes from archive into `first_tx`.
+            // Producer thread: streams exact `block.comp_size` bytes from archive into `first_writer`.
             let comp_size = block.comp_size;
             let producer_handle = scope.spawn(move || -> Result<()> {
-                let mut writer = PipeWriter::new(first_tx);
                 let mut limited = reader_ref.take(comp_size);
                 let mut buf = vec![0u8; PIPE_CHUNK_SIZE];
                 loop {
@@ -353,27 +355,26 @@ where
                     if n == 0 {
                         break;
                     }
-                    writer.write_all(&buf[..n])?;
+                    first_writer.write_all(&buf[..n])?;
                 }
-                writer.flush()?;
+                first_writer.flush()?;
                 Ok(())
             });
 
-            // Chain codec worker threads connected by bounded RAM pipes.
-            let mut prev_rx = first_rx;
+            // Chain codec worker threads connected by bounded, buffer-pooled RAM pipes.
+            let mut prev_reader = first_reader;
             let mut stage_handles = Vec::with_capacity(stage_count);
 
             for (idx, (spec, decoder)) in stages.into_iter().enumerate() {
-                let (next_tx, next_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND);
+                let (mut stage_out, next_reader) = make_pipe();
                 let expected_orig = if idx + 1 == stage_count {
                     Some(block.total_orig_size)
                 } else {
                     None
                 };
 
+                let mut stage_in = prev_reader;
                 let handle = scope.spawn(move || -> Result<u64> {
-                    let mut stage_in = PipeReader::new(prev_rx);
-                    let mut stage_out = PipeWriter::new(next_tx);
                     let written =
                         decoder.decode(&mut stage_in, &mut stage_out, &spec.params, expected_orig)?;
                     stage_out.flush()?;
@@ -381,11 +382,11 @@ where
                 });
 
                 stage_handles.push(handle);
-                prev_rx = next_rx;
+                prev_reader = next_reader;
             }
 
             // Consumer (current thread): writes files to disk and verifies per-file CRC-32.
-            let mut final_reader = PipeReader::new(prev_rx);
+            let mut final_reader = prev_reader;
             let write_res = write_solid_files(
                 &mut final_reader,
                 &block_files,

@@ -8,8 +8,11 @@ pub mod method;
 pub mod pipeline;
 
 pub use codec::{CodecDecoder, CodecInfo, CodecKind, CodecRegistry, LzmaCodec, StoringCodec};
-pub use codecs::{DeltaCodec, FourByFourCodec, SREP_SIGNATURE, SrepCodec};
-pub use crc::{CRC32_POLY_IEEE, CRC32_POLY_REPACK_FG, Crc32Hasher, Crc32Mode, KNOWN_POLYNOMIALS};
+pub use codecs::{DeltaCodec, ExeCodec, FourByFourCodec, SREP_SIGNATURE, SrepCodec};
+pub use crc::{
+    CRC32_POLY_IEEE, CRC32_POLY_REPACK_FG, Crc32Hasher, Crc32Mode, KNOWN_POLYNOMIALS,
+    StreamingCrc32,
+};
 pub use error::{FarcError, Result};
 pub use events::ProgressEvent;
 pub use format::{
