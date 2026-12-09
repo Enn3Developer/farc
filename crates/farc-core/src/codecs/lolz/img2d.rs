@@ -124,7 +124,7 @@ impl LmsChannel {
         } else {
             let z = zigzag_u8_from_i8(known_err);
             let (sym, extra) = lms_bucket_for(z);
-            let mut cost = Rans::cost_cdf16(&mut self.cdf[ctx], sym, 7);
+            let mut cost = rc.cost_cdf16(&mut self.cdf[ctx], sym, 7);
             if extra > 0 {
                 cost += (extra as u64) << 12;
             }
@@ -646,7 +646,7 @@ impl Img2dModels {
         let (n, mut cost) = if decode {
             rc.dec_cdf9_cost(&mut self.fix1.len_cdf[ctx], 6, need_cost)?
         } else {
-            (kn, Rans::cost_cdf9(&mut self.fix1.len_cdf[ctx], kn, 6))
+            (kn, rc.cost_cdf9(&mut self.fix1.len_cdf[ctx], kn, 6))
         };
         let mut v = 0u32;
         if n > 0 {
@@ -659,7 +659,7 @@ impl Img2dModels {
                 let (bit, cb) = if decode {
                     rc.dec_bit16_cost(&mut self.fix1.bits[slot % 1024], 5, need_cost)?
                 } else {
-                    (kb, Rans::cost_bit16(&mut self.fix1.bits[slot % 1024], kb, 5))
+                    (kb, rc.cost_bit16(&mut self.fix1.bits[slot % 1024], kb, 5))
                 };
                 cost += cb;
                 v = (v << 1) | bit;
@@ -687,7 +687,7 @@ impl Img2dModels {
         let (n, mut cost) = if decode {
             rc.dec_cdf9_cost(&mut self.fix2.len_cdf[ctx], 6, need_cost)?
         } else {
-            (kn, Rans::cost_cdf9(&mut self.fix2.len_cdf[ctx], kn, 6))
+            (kn, rc.cost_cdf9(&mut self.fix2.len_cdf[ctx], kn, 6))
         };
         let mut v0 = 0u32;
         let mut v1 = 0u32;
@@ -700,14 +700,14 @@ impl Img2dModels {
                 let (b0, c0) = if decode {
                     rc.dec_bit16_cost(&mut self.fix2.bits[base % 16384], 5, need_cost)?
                 } else {
-                    (kb0, Rans::cost_bit16(&mut self.fix2.bits[base % 16384], kb0, 5))
+                    (kb0, rc.cost_bit16(&mut self.fix2.bits[base % 16384], kb0, 5))
                 };
                 cost += c0;
                 let kb1 = (kz1 >> bp) & 1;
                 let (b1, c1) = if decode {
                     rc.dec_bit16_cost(&mut self.fix2.bits[(base + 1 + b0 as usize) % 16384], 5, need_cost)?
                 } else {
-                    (kb1, Rans::cost_bit16(&mut self.fix2.bits[(base + 1 + b0 as usize) % 16384], kb1, 5))
+                    (kb1, rc.cost_bit16(&mut self.fix2.bits[(base + 1 + b0 as usize) % 16384], kb1, 5))
                 };
                 cost += c1;
                 v0 = (v0 << 1) | b0;
@@ -749,7 +749,7 @@ impl Img2dModels {
         let (n, mut cost) = if decode {
             rc.dec_cdf9_cost(&mut self.fix3.len_cdf[ctx], 6, need_cost)?
         } else {
-            (kn, Rans::cost_cdf9(&mut self.fix3.len_cdf[ctx], kn, 6))
+            (kn, rc.cost_cdf9(&mut self.fix3.len_cdf[ctx], kn, 6))
         };
         let mut v = [0u32; 3];
         if n > 0 {
@@ -761,7 +761,7 @@ impl Img2dModels {
             let (s0, cs0) = if decode {
                 rc.dec_cdf8_cost(&mut self.fix3.plane_cdf[idx0], 8, need_cost)?
             } else {
-                (ks0, Rans::cost_cdf8(&mut self.fix3.plane_cdf[idx0], ks0, 8))
+                (ks0, rc.cost_cdf8(&mut self.fix3.plane_cdf[idx0], ks0, 8))
             };
             cost += cs0;
             v[0] = (s0 & 1) as u32;
@@ -777,7 +777,7 @@ impl Img2dModels {
                 let (s, cs) = if decode {
                     rc.dec_cdf8_cost(&mut self.fix3.plane_cdf[idx], 8, need_cost)?
                 } else {
-                    (ks, Rans::cost_cdf8(&mut self.fix3.plane_cdf[idx], ks, 8))
+                    (ks, rc.cost_cdf8(&mut self.fix3.plane_cdf[idx], ks, 8))
                 };
                 cost += cs;
                 v[0] = (v[0] << 1) | ((s & 1) as u32);
@@ -823,7 +823,7 @@ impl Img2dModels {
         let (n, mut cost) = if decode {
             rc.dec_cdf9_cost(&mut self.fix4.len_cdf[ctx], 6, need_cost)?
         } else {
-            (kn, Rans::cost_cdf9(&mut self.fix4.len_cdf[ctx], kn, 6))
+            (kn, rc.cost_cdf9(&mut self.fix4.len_cdf[ctx], kn, 6))
         };
         let mut v = [0u32; 4];
         if n > 0 {
@@ -838,7 +838,7 @@ impl Img2dModels {
                 let (s, cs) = if decode {
                     rc.dec_cdf16_cost(&mut self.fix4.plane_cdf[idx], 7, need_cost)?
                 } else {
-                    (ks, Rans::cost_cdf16(&mut self.fix4.plane_cdf[idx], ks, 7))
+                    (ks, rc.cost_cdf16(&mut self.fix4.plane_cdf[idx], ks, 7))
                 };
                 cost += cs;
                 v[0] = (v[0] << 1) | ((s & 1) as u32);

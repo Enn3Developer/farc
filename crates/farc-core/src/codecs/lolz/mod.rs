@@ -72,11 +72,6 @@ pub(crate) fn cost_table() -> &'static [u16; 8192] {
     })
 }
 
-#[inline(always)]
-pub(crate) fn cost_for_q13(idx: usize) -> u64 {
-    cost_table()[idx.min(8191)] as u64
-}
-
 const DXT_STRIDE_MULT: [isize; 3] = [2, 4, 4];
 const LZ_MEDIA: [usize; 16] = [15; 16];
 
@@ -287,12 +282,12 @@ impl<'a> Rans<'a> {
         let rem = self.state & 0x3fff;
         let q = self.state >> 14;
         let (bit, cost) = if rem < p {
-            let c = if need_cost { cost_for_q13((p >> 1) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[((p >> 1) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * p + rem;
             *prob = (p + ((0x4000 - p) >> shift)) as u16;
             (0, c)
         } else {
-            let c = if need_cost { cost_for_q13(((0x4000 - p) >> 1) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[(((0x4000 - p) >> 1) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * (0x4000 - p) + (rem - p);
             *prob = (p - (p >> shift)) as u16;
             (1, c)
@@ -302,14 +297,14 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_bit14(prob: &mut u16, bit: u32, shift: u32) -> u64 {
+    pub(crate) fn cost_bit14(&self, prob: &mut u16, bit: u32, shift: u32) -> u64 {
         let p = *prob as u32;
         if bit == 0 {
-            let c = cost_for_q13((p >> 1) as usize);
+            let c = self.cost_tbl[((p >> 1) as usize).min(8191)] as u64;
             *prob = (p + ((0x4000 - p) >> shift)) as u16;
             c
         } else {
-            let c = cost_for_q13(((0x4000 - p) >> 1) as usize);
+            let c = self.cost_tbl[(((0x4000 - p) >> 1) as usize).min(8191)] as u64;
             *prob = (p - (p >> shift)) as u16;
             c
         }
@@ -345,12 +340,12 @@ impl<'a> Rans<'a> {
         let rem = self.state & 0x7fff;
         let q = self.state >> 15;
         let (bit, cost) = if rem < p {
-            let c = if need_cost { cost_for_q13((p >> 2) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[((p >> 2) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * p + rem;
             *prob = (p + ((0x8000 - p) >> shift)) as u16;
             (0, c)
         } else {
-            let c = if need_cost { cost_for_q13(((0x8000 - p) >> 2) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[(((0x8000 - p) >> 2) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * (0x8000 - p) + (rem - p);
             *prob = (p - (p >> shift)) as u16;
             (1, c)
@@ -360,14 +355,14 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_bit15(prob: &mut u16, bit: u32, shift: u32) -> u64 {
+    pub(crate) fn cost_bit15(&self, prob: &mut u16, bit: u32, shift: u32) -> u64 {
         let p = *prob as u32;
         if bit == 0 {
-            let c = cost_for_q13((p >> 2) as usize);
+            let c = self.cost_tbl[((p >> 2) as usize).min(8191)] as u64;
             *prob = (p + ((0x8000 - p) >> shift)) as u16;
             c
         } else {
-            let c = cost_for_q13(((0x8000 - p) >> 2) as usize);
+            let c = self.cost_tbl[(((0x8000 - p) >> 2) as usize).min(8191)] as u64;
             *prob = (p - (p >> shift)) as u16;
             c
         }
@@ -384,12 +379,12 @@ impl<'a> Rans<'a> {
         let rem = self.state & 0xffff;
         let q = self.state >> 16;
         let (bit, cost) = if rem < p {
-            let c = if need_cost { cost_for_q13((p >> 3) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[((p >> 3) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * p + rem;
             *prob = (p + ((0x10000 - p) >> shift)) as u16;
             (0, c)
         } else {
-            let c = if need_cost { cost_for_q13(((0x10000 - p) >> 3) as usize) } else { 0 };
+            let c = if need_cost { self.cost_tbl[(((0x10000 - p) >> 3) as usize).min(8191)] as u64 } else { 0 };
             self.state = q * (0x10000 - p) + (rem - p);
             *prob = (p - (p >> shift)) as u16;
             (1, c)
@@ -399,14 +394,14 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_bit16(prob: &mut u16, bit: u32, shift: u32) -> u64 {
+    pub(crate) fn cost_bit16(&self, prob: &mut u16, bit: u32, shift: u32) -> u64 {
         let p = *prob as u32;
         if bit == 0 {
-            let c = cost_for_q13((p >> 3) as usize);
+            let c = self.cost_tbl[((p >> 3) as usize).min(8191)] as u64;
             *prob = (p + ((0x10000 - p) >> shift)) as u16;
             c
         } else {
-            let c = cost_for_q13(((0x10000 - p) >> 3) as usize);
+            let c = self.cost_tbl[(((0x10000 - p) >> 3) as usize).min(8191)] as u64;
             *prob = (p - (p >> shift)) as u16;
             c
         }
@@ -459,15 +454,35 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    fn cost_cdf_generic<const N: usize>(cdf: &mut [u16], sym: usize, shift: u32) -> u64 {
+    fn cost_cdf_generic<const N: usize>(&self, cdf: &mut [u16], sym: usize, shift: u32) -> u64 {
         let freq = (cdf[sym + 1] as u32) - (cdf[sym] as u32);
         Self::update_cdf::<N>(cdf, sym, shift);
-        cost_for_q13((freq >> 2) as usize)
+        self.cost_tbl[((freq >> 2) as usize).min(8191)] as u64
     }
 
     #[inline(always)]
     pub(crate) fn dec_cdf4(&mut self, cdf: &mut [u16; 5], shift: u32) -> Result<usize> {
-        Ok(self.dec_cdf_generic::<4>(cdf, shift, false)?.0)
+        let rem = self.state & 0x7fff;
+        let q = self.state >> 15;
+        let rem16 = rem as u16;
+        let s = usize::from(cdf[1] <= rem16)
+            + usize::from(cdf[2] <= rem16)
+            + usize::from(cdf[3] <= rem16);
+        let lo = cdf[s] as u32;
+        let hi = cdf[s + 1] as u32;
+        self.state = q * (hi - lo) + (rem - lo);
+        let step = (1i32 << shift) >> 2;
+        let c1 = cdf[1] as i32;
+        let c2 = cdf[2] as i32;
+        let c3 = cdf[3] as i32;
+        let t1 = step + if 1 > s { 32767 } else { 0 };
+        let t2 = 2 * step + if 2 > s { 32767 } else { 0 };
+        let t3 = 3 * step + if 3 > s { 32767 } else { 0 };
+        cdf[1] = (c1 + ((t1 - c1) >> shift)) as u16;
+        cdf[2] = (c2 + ((t2 - c2) >> shift)) as u16;
+        cdf[3] = (c3 + ((t3 - c3) >> shift)) as u16;
+        self.renorm()?;
+        Ok(s)
     }
 
     #[inline(always)]
@@ -476,8 +491,8 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_cdf7(cdf: &mut [u16; 8], sym: usize, shift: u32) -> u64 {
-        Self::cost_cdf_generic::<7>(cdf, sym, shift)
+    pub(crate) fn cost_cdf7(&self, cdf: &mut [u16; 8], sym: usize, shift: u32) -> u64 {
+        self.cost_cdf_generic::<7>(cdf, sym, shift)
     }
 
     #[inline(always)]
@@ -486,8 +501,8 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_cdf8(cdf: &mut [u16; 9], sym: usize, shift: u32) -> u64 {
-        Self::cost_cdf_generic::<8>(cdf, sym, shift)
+    pub(crate) fn cost_cdf8(&self, cdf: &mut [u16; 9], sym: usize, shift: u32) -> u64 {
+        self.cost_cdf_generic::<8>(cdf, sym, shift)
     }
 
     #[inline(always)]
@@ -496,8 +511,8 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_cdf9(cdf: &mut [u16; 10], sym: usize, shift: u32) -> u64 {
-        Self::cost_cdf_generic::<9>(cdf, sym, shift)
+    pub(crate) fn cost_cdf9(&self, cdf: &mut [u16; 10], sym: usize, shift: u32) -> u64 {
+        self.cost_cdf_generic::<9>(cdf, sym, shift)
     }
 
     #[inline(always)]
@@ -506,8 +521,8 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_cdf16(cdf: &mut [u16; 17], sym: usize, shift: u32) -> u64 {
-        Self::cost_cdf_generic::<16>(cdf, sym, shift)
+    pub(crate) fn cost_cdf16(&self, cdf: &mut [u16; 17], sym: usize, shift: u32) -> u64 {
+        self.cost_cdf_generic::<16>(cdf, sym, shift)
     }
 
     #[inline(always)]
@@ -516,8 +531,8 @@ impl<'a> Rans<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn cost_cdf32(cdf: &mut [u16; 33], sym: usize, shift: u32) -> u64 {
-        Self::cost_cdf_generic::<32>(cdf, sym, shift)
+    pub(crate) fn cost_cdf32(&self, cdf: &mut [u16; 33], sym: usize, shift: u32) -> u64 {
+        self.cost_cdf_generic::<32>(cdf, sym, shift)
     }
 
     #[inline(always)]

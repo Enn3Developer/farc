@@ -87,24 +87,78 @@ fn suffix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -
 }
 
 /// `PreflateHashChainExt`.
+const SUB16_BITS: usize = 10;
+const SUB16_SIZE: usize = 1 << SUB16_BITS;
+const SUB16_MASK: usize = SUB16_SIZE - 1;
+const SUB16_THRESHOLD: usize = 256;
+
+#[inline(always)]
+fn hash16_sub(h8: u64, h8_hi: u64) -> usize {
+    let x = h8.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h8_hi.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x >> (64 - SUB16_BITS)) as usize & SUB16_MASK
+}
+
 struct FlatBucket {
     pos: Vec<u16>,
     head8: Vec<u64>,
+    /// Lazy 16-byte sub-chain (1-based indices into `pos`, 0 = none).
+    /// Built ONLY when `find_match` actually searches `best_len >= 15` on a huge bucket (>= 256).
+    indexed16: bool,
+    head16_tbl: Box<[u16; SUB16_SIZE]>,
+    prev16: Vec<u16>,
 }
 
 impl FlatBucket {
     fn with_capacity(cap: usize) -> Self {
-        Self { pos: Vec::with_capacity(cap), head8: Vec::with_capacity(cap) }
+        Self {
+            pos: Vec::with_capacity(cap),
+            head8: Vec::with_capacity(cap),
+            indexed16: false,
+            head16_tbl: vec![0u16; SUB16_SIZE].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!()),
+            prev16: Vec::new(),
+        }
     }
     #[inline]
     fn clear(&mut self) {
         self.pos.clear();
         self.head8.clear();
+        if self.indexed16 {
+            self.indexed16 = false;
+            self.prev16.clear();
+        }
     }
     #[inline]
-    fn push(&mut self, p: u16, h8: u64) {
+    fn push(&mut self, p: u16, h8: u64, data: &[u8], abs_pos: usize) {
+        let idx = self.pos.len();
         self.pos.push(p);
         self.head8.push(h8);
+        if self.indexed16 && idx < 65535 {
+            let slot1 = (idx + 1) as u16;
+            let h8_hi = if abs_pos + 8 < data.len() { load64_safe(data, abs_pos + 8) } else { 0 };
+            let b16 = hash16_sub(h8, h8_hi);
+            self.prev16.push(self.head16_tbl[b16]);
+            self.head16_tbl[b16] = slot1;
+        }
+    }
+    #[cold]
+    fn ensure_sub16(&mut self, data: &[u8], shift: u32) {
+        if self.indexed16 {
+            return;
+        }
+        self.head16_tbl.fill(0);
+        let n = self.pos.len().min(65535);
+        self.prev16.clear();
+        self.prev16.reserve(n);
+        for idx in 0..n {
+            let slot1 = (idx + 1) as u16;
+            let h8 = self.head8[idx];
+            let abs_pos = (self.pos[idx] as u32).wrapping_add(shift) as usize;
+            let h8_hi = if abs_pos + 8 < data.len() { load64_safe(data, abs_pos + 8) } else { 0 };
+            let b16 = hash16_sub(h8, h8_hi);
+            self.prev16.push(self.head16_tbl[b16]);
+            self.head16_tbl[b16] = slot1;
+        }
+        self.indexed16 = true;
     }
 }
 
@@ -257,7 +311,7 @@ impl HashChain {
         while cur != 0 {
             let abs_pos = (cur as u32).wrapping_add(shift) as usize;
             let h8 = if abs_pos < data.len() { load64_safe(data, abs_pos) } else { 0 };
-            b.push(cur, h8);
+            b.pos.push(cur); b.head8.push(h8);
             cur = self.prev[cur as usize];
         }
         b.pos.reverse();
@@ -298,7 +352,7 @@ impl HashChain {
             let bid = self.bucket_id[h];
             if bid != 0 {
                 let abs_pos = (pos + i - 2) as usize;
-                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, abs_pos));
+                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, abs_pos), data, abs_pos);
             }
         }
         self.pos = pos + l;
@@ -320,7 +374,7 @@ impl HashChain {
             self.head[h] = p as u16;
             let bid = self.bucket_id[h];
             if bid != 0 {
-                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, pos as usize));
+                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, pos as usize), data, pos as usize);
             }
             for i in 1..l {
                 self.chain_depth[ix((pos + i).wrapping_sub(self.total_shift))] = 0xffff_8000;
@@ -730,7 +784,7 @@ impl<'a> TokenPredictor<'a> {
         let mut best_dist = 0u32;
 
         if bid != 0 {
-            let bucket = &self.hash.buckets[(bid - 1) as usize];
+            let bucket = &mut self.hash.buckets[(bid - 1) as usize];
             let pos_all = bucket.pos.as_slice();
             let h8_all = bucket.head8.as_slice();
             let len = pos_all.len();
@@ -792,8 +846,51 @@ impl<'a> TokenPredictor<'a> {
             } else {
                 rest_pos.partition_point(|&p| (p as u32) < min_pos)
             };
-            let rem_pos = &pos_all[rest_start + cut..rest_end];
-            let rem_h8 = &h8_all[rest_start + cut..rest_end];
+            let start_bound = rest_start + cut;
+            let rem_len_total = rest_end - start_bound;
+
+            // Lazy 16-byte sub-chain for huge buckets (>= 256 candidates) when `best_len >= 15`:
+            // avoids scanning thousands of 8-byte collisions in O(N) with zero cost on smaller buckets.
+            if best_len >= 15 && (bucket.indexed16 || rem_len_total >= SUB16_THRESHOLD) {
+                if !bucket.indexed16 {
+                    let shift = self.hash.total_shift;
+                    bucket.ensure_sub16(self.data, shift);
+                }
+                let pos_all = bucket.pos.as_slice();
+                let h8_all = bucket.head8.as_slice();
+                let mut off = (best_len - 3) as usize;
+                let mut target4 = load32(d, input + off);
+                let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
+                let b16 = hash16_sub(target_h8, target_h8_hi);
+                let mut i = bucket.head16_tbl[b16] as usize;
+                while i > start_bound {
+                    let idx = i - 1;
+                    if idx < rest_end && h8_all[idx] == target_h8 {
+                        let m = base.wrapping_add(pos_all[idx] as usize);
+                        if load32(d, m + off) == target4 {
+                            let ml = common(d, m, input, 8, max_len);
+                            if ml > best_len {
+                                best_len = ml;
+                                best_dist = (input - m) as u32;
+                                if ml >= nice_len {
+                                    return Token::reference(best_len, best_dist);
+                                }
+                                off = (best_len - 3) as usize;
+                                target4 = load32(d, input + off);
+                            }
+                        }
+                    }
+                    i = bucket.prev16[idx] as usize;
+                }
+                return if best_len > prev_len {
+                    Token::reference(best_len, best_dist)
+                } else {
+                    Token::NONE
+                };
+            }
+
+            let rem_pos = &pos_all[start_bound..rest_end];
+            let rem_h8 = &h8_all[start_bound..rest_end];
 
             let mut off = best_len.saturating_sub(3) as usize;
             let mut target4 = if best_len >= 8 { load32(d, input + off) } else { 0 };
@@ -863,7 +960,44 @@ impl<'a> TokenPredictor<'a> {
                     }
                 }
             }
-            while c > 0 {
+            if best_len >= 15 && c * 8 >= SUB16_THRESHOLD {
+                let cur_upper = start_bound + c * 8;
+                if !bucket.indexed16 {
+                    let shift = self.hash.total_shift;
+                    bucket.ensure_sub16(self.data, shift);
+                }
+                let pos_all = bucket.pos.as_slice();
+                let h8_all = bucket.head8.as_slice();
+                let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
+                let b16 = hash16_sub(target_h8, target_h8_hi);
+                let mut ii = bucket.head16_tbl[b16] as usize;
+                while ii > start_bound {
+                    let idx = ii - 1;
+                    if idx < cur_upper && h8_all[idx] == target_h8 {
+                        let mm = base.wrapping_add(pos_all[idx] as usize);
+                        if load32(d, mm + off) == target4 {
+                            let ml2 = common(d, mm, input, 8, max_len);
+                            if ml2 > best_len {
+                                best_len = ml2;
+                                best_dist = (input - mm) as u32;
+                                if ml2 >= nice_len {
+                                    return Token::reference(best_len, best_dist);
+                                }
+                                off = (best_len - 3) as usize;
+                                target4 = load32(d, input + off);
+                            }
+                        }
+                    }
+                    ii = bucket.prev16[idx] as usize;
+                }
+                return if best_len > prev_len {
+                    Token::reference(best_len, best_dist)
+                } else {
+                    Token::NONE
+                };
+            }
+
+                        while c > 0 {
                 c -= 1;
                 let base_i = c * 8;
                 let h_blk: &[u64; 8] = rem_h8[base_i..base_i + 8].try_into().unwrap();
@@ -886,6 +1020,38 @@ impl<'a> TokenPredictor<'a> {
                                     }
                                     off = (best_len - 3) as usize;
                                     target4 = load32(d, input + off);
+                                    if best_len >= 15 && c * 8 >= SUB16_THRESHOLD {
+                                        let cur_upper = start_bound + base_i + j;
+                                        if !bucket.indexed16 {
+                                            let shift = self.hash.total_shift;
+                                            bucket.ensure_sub16(self.data, shift);
+                                        }
+                                        let pos_all = bucket.pos.as_slice();
+                                        let h8_all = bucket.head8.as_slice();
+                                        let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
+                                        let b16 = hash16_sub(target_h8, target_h8_hi);
+                                        let mut ii = bucket.head16_tbl[b16] as usize;
+                                        while ii > start_bound {
+                                            let idx = ii - 1;
+                                            if idx < cur_upper && h8_all[idx] == target_h8 {
+                                                let mm = base.wrapping_add(pos_all[idx] as usize);
+                                                if load32(d, mm + off) == target4 {
+                                                    let ml2 = common(d, mm, input, 8, max_len);
+                                                    if ml2 > best_len {
+                                                        best_len = ml2;
+                                                        best_dist = (input - mm) as u32;
+                                                        if ml2 >= nice_len {
+                                                            return Token::reference(best_len, best_dist);
+                                                        }
+                                                        off = (best_len - 3) as usize;
+                                                        target4 = load32(d, input + off);
+                                                    }
+                                                }
+                                            }
+                                            ii = bucket.prev16[idx] as usize;
+                                        }
+                                        return Token::reference(best_len, best_dist);
+                                    }
                                 }
                             }
                         }

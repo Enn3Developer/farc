@@ -44,14 +44,14 @@ impl ByteModel {
             rc.dec_cdf16_cost(&mut self.hi[ctx], 7, need_cost)?
         } else {
             let s = (known >> 4) as usize;
-            (s, Rans::cost_cdf16(&mut self.hi[ctx], s, 7))
+            (s, rc.cost_cdf16(&mut self.hi[ctx], s, 7))
         };
         let lo_idx = hi * self.n + ctx;
         let (lo, c2) = if decode {
             rc.dec_cdf16_cost(&mut self.lo[lo_idx], 7, need_cost)?
         } else {
             let s = (known & 0xf) as usize;
-            (s, Rans::cost_cdf16(&mut self.lo[lo_idx], s, 7))
+            (s, rc.cost_cdf16(&mut self.lo[lo_idx], s, 7))
         };
         Ok((((hi << 4) | lo) as u8, c1 + c2))
     }
@@ -533,7 +533,7 @@ impl DxtModels {
         let (n, mut cost) = if decode {
             rc.dec_cdf9_cost(&mut self.am0_n[c0 * 9 + c1], 6, need_cost)?
         } else {
-            (known_n, Rans::cost_cdf9(&mut self.am0_n[c0 * 9 + c1], known_n, 6))
+            (known_n, rc.cost_cdf9(&mut self.am0_n[c0 * 9 + c1], known_n, 6))
         };
 
         let mut v0 = 0u32;
@@ -558,7 +558,7 @@ impl DxtModels {
                 let (b0, c_b0) = if decode {
                     rc.dec_bit14_cost(&mut self.am0_bits[cell_idx][0], 4, need_cost)?
                 } else {
-                    (b0_known, Rans::cost_bit14(&mut self.am0_bits[cell_idx][0], b0_known, 4))
+                    (b0_known, rc.cost_bit14(&mut self.am0_bits[cell_idx][0], b0_known, 4))
                 };
                 cost += c_b0;
 
@@ -567,7 +567,7 @@ impl DxtModels {
                 let (b1, c_b1) = if decode {
                     rc.dec_bit14_cost(&mut self.am0_bits[cell_idx][b1_slot], 4, need_cost)?
                 } else {
-                    (b1_known, Rans::cost_bit14(&mut self.am0_bits[cell_idx][b1_slot], b1_known, 4))
+                    (b1_known, rc.cost_bit14(&mut self.am0_bits[cell_idx][b1_slot], b1_known, 4))
                 };
                 cost += c_b1;
 
@@ -609,7 +609,7 @@ impl DxtModels {
         let (sign, c2) = if decode {
             rc.dec_bit15_cost(&mut self.am1_sign[c_sign * 2 + left_le], 6, need_cost)?
         } else {
-            (k_sign, Rans::cost_bit15(&mut self.am1_sign[c_sign * 2 + left_le], k_sign, 6))
+            (k_sign, rc.cost_bit15(&mut self.am1_sign[c_sign * 2 + left_le], k_sign, 6))
         };
         let (adiff, c3) = self.am1_diff.run(
             rc,
@@ -652,7 +652,7 @@ impl DxtModels {
         let (sign, c1) = if decode {
             rc.dec_bit15_cost(&mut self.am2_sign[c_ld * 2 + left_le], 6, need_cost)?
         } else {
-            (k_sign, Rans::cost_bit15(&mut self.am2_sign[c_ld * 2 + left_le], k_sign, 6))
+            (k_sign, rc.cost_bit15(&mut self.am2_sign[c_ld * 2 + left_le], k_sign, 6))
         };
         let c_tavg = bsr_p1((ctx.top_a0 + ctx.top_a1) >> 2);
         let (adiff, c2) = self.am2_diff.run(
@@ -747,41 +747,48 @@ impl DxtModels {
         };
 
         let mut syms = [[0usize; 4]; 4];
-        let mut vals = [[0u32; 4]; 4];
         let mut ranks = [[0u32; 4]; 4];
+        let mut out = 0u64;
 
-        for y in 0..4 {
-            for x in 0..4 {
-                let sym = if y == 0 && x == 0 {
-                    let pred = med_u32(l_edge[0], t_edge[0], l_edge[0]);
-                    let p_idx = argmin_u8_8(&pal, pred);
-                    rc.dec_cdf8(&mut self.ai_edge[edge_base + p_idx], 6)?
-                } else if y == 0 {
-                    let pred = med_u32(vals[0][x - 1], t_edge[x], t_edge[x - 1]);
-                    let p_idx = argmin_u8_8(&pal, pred);
-                    let row = 1 + syms[0][x - 1];
-                    rc.dec_cdf8(&mut self.ai_edge[edge_base + row * 8 + p_idx], 6)?
-                } else if x == 0 {
-                    let pred = med_u32(l_edge[y], vals[y - 1][0], l_edge[y - 1]);
-                    let p_idx = argmin_u8_8(&pal, pred);
-                    let row = 9 + syms[y - 1][0];
-                    rc.dec_cdf8(&mut self.ai_edge[edge_base + row * 8 + p_idx], 6)?
-                } else {
-                    let pred_rk = med_u32(ranks[y][x - 1], ranks[y - 1][x], ranks[y - 1][x - 1]) as usize;
-                    let ctx = syms[y - 1][x - 1] * 64 + syms[y - 1][x] * 8 + syms[y][x - 1];
-                    rc.dec_cdf8(&mut self.ai_inner[inner_base + pred_rk * 512 + ctx], 6)?
-                };
-                syms[y][x] = sym;
-                vals[y][x] = pal[sym] as u32;
-                ranks[y][x] = rank[sym] as u32;
-            }
+        // (0, 0)
+        let pred00 = med_u32(l_edge[0], t_edge[0], l_edge[0]);
+        let s00 = rc.dec_cdf8(&mut self.ai_edge[edge_base + argmin_u8_8(&pal, pred00)], 6)?;
+        syms[0][0] = s00;
+        let mut prev_val = pal[s00] as u32;
+        let mut col0_val = prev_val;
+        ranks[0][0] = rank[s00] as u32;
+        out |= s00 as u64;
+
+        // Row 0, x = 1..4
+        for x in 1..4 {
+            let pred = med_u32(prev_val, t_edge[x], t_edge[x - 1]);
+            let p_idx = argmin_u8_8(&pal, pred);
+            let row = 1 + syms[0][x - 1];
+            let s = rc.dec_cdf8(&mut self.ai_edge[edge_base + row * 8 + p_idx], 6)?;
+            syms[0][x] = s;
+            prev_val = pal[s] as u32;
+            ranks[0][x] = rank[s] as u32;
+            out |= (s as u64) << (x * 3);
         }
 
-        let mut out = 0u64;
-        for y in 0..4 {
-            for x in 0..4 {
-                let bit_off = (y * 4 + x) * 3;
-                out |= (syms[y][x] as u64) << bit_off;
+        // Rows 1..4
+        for y in 1..4 {
+            let pred = med_u32(l_edge[y], col0_val, l_edge[y - 1]);
+            let p_idx = argmin_u8_8(&pal, pred);
+            let row = 9 + syms[y - 1][0];
+            let s0 = rc.dec_cdf8(&mut self.ai_edge[edge_base + row * 8 + p_idx], 6)?;
+            syms[y][0] = s0;
+            col0_val = pal[s0] as u32;
+            ranks[y][0] = rank[s0] as u32;
+            out |= (s0 as u64) << (y * 12);
+
+            for x in 1..4 {
+                let pred_rk = med_u32(ranks[y][x - 1], ranks[y - 1][x], ranks[y - 1][x - 1]) as usize;
+                let ctx = syms[y - 1][x - 1] * 64 + syms[y - 1][x] * 8 + syms[y][x - 1];
+                let s = rc.dec_cdf8(&mut self.ai_inner[inner_base + pred_rk * 512 + ctx], 6)?;
+                syms[y][x] = s;
+                ranks[y][x] = rank[s] as u32;
+                out |= (s as u64) << ((y * 4 + x) * 3);
             }
         }
         Ok(out)
@@ -956,7 +963,7 @@ impl DxtModels {
         let (n0, mut cost) = if decode {
             rc.dec_cdf7_cost(&mut self.cm0_n0[idx0], 6, need_cost)?
         } else {
-            (kn0, Rans::cost_cdf7(&mut self.cm0_n0[idx0], kn0, 6))
+            (kn0, rc.cost_cdf7(&mut self.cm0_n0[idx0], kn0, 6))
         };
 
         let mut v0 = 0u32;
@@ -971,7 +978,7 @@ impl DxtModels {
                 let (s, cs) = if decode {
                     rc.dec_cdf8_cost(&mut self.cm0_b0[cidx], 6, need_cost)?
                 } else {
-                    (ks, Rans::cost_cdf8(&mut self.cm0_b0[cidx], ks, 6))
+                    (ks, rc.cost_cdf8(&mut self.cm0_b0[cidx], ks, 6))
                 };
                 cost += cs;
                 let bits = (((s & 1) as u32) << 16) | (((s & 2) as u32) << 7) | (((s & 4) as u32) >> 2);
@@ -984,7 +991,7 @@ impl DxtModels {
         let (n1, cn1) = if decode {
             rc.dec_cdf7_cost(&mut self.cm0_n1[idx1], 6, need_cost)?
         } else {
-            (kn1, Rans::cost_cdf7(&mut self.cm0_n1[idx1], kn1, 6))
+            (kn1, rc.cost_cdf7(&mut self.cm0_n1[idx1], kn1, 6))
         };
         cost += cn1;
 
@@ -1000,7 +1007,7 @@ impl DxtModels {
                 let (s, cs) = if decode {
                     rc.dec_cdf8_cost(&mut self.cm0_b1[cidx], 6, need_cost)?
                 } else {
-                    (ks, Rans::cost_cdf8(&mut self.cm0_b1[cidx], ks, 6))
+                    (ks, rc.cost_cdf8(&mut self.cm0_b1[cidx], ks, 6))
                 };
                 cost += cs;
                 let bits = (((s & 1) as u32) << 16) | (((s & 2) as u32) << 7) | (((s & 4) as u32) >> 2);
@@ -1111,7 +1118,7 @@ impl DxtModels {
         if decode {
             rc.dec_cdf32_cost(cdf, 7, need_cost)
         } else {
-            Ok((known, Rans::cost_cdf32(cdf, known, 7)))
+            Ok((known, rc.cost_cdf32(cdf, known, 7)))
         }
     }
 
@@ -1126,7 +1133,7 @@ impl DxtModels {
         if decode {
             rc.dec_cdf8_cost(cdf, 6, need_cost)
         } else {
-            Ok((known, Rans::cost_cdf8(cdf, known, 6)))
+            Ok((known, rc.cost_cdf8(cdf, known, 6)))
         }
     }
 
@@ -1182,42 +1189,50 @@ impl DxtModels {
         };
 
         let mut syms = [[0usize; 4]; 4];
-        let mut vals = [[0u32; 4]; 4];
         let mut ranks = [[0u32; 4]; 4];
+        let mut out = 0u32;
 
-        for y in 0..4 {
-            for x in 0..4 {
-                let sym = if y == 0 && x == 0 {
-                    let pred = l_edge[0];
-                    let p_idx = argmin_u8_4(&pal, pred);
-                    rc.dec_cdf4(&mut self.ci_edge[edge_base + p_idx], 7)?
-                } else if y == 0 {
-                    let pred = med_u32(vals[0][x - 1], t_edge[x], t_edge[x - 1]);
-                    let p_idx = argmin_u8_4(&pal, pred);
-                    let row = 1 + syms[0][x - 1];
-                    rc.dec_cdf4(&mut self.ci_edge[edge_base + row * 4 + p_idx], 7)?
-                } else if x == 0 {
-                    let pred = med_u32(l_edge[y], vals[y - 1][0], l_edge[y - 1]);
-                    let p_idx = argmin_u8_4(&pal, pred);
-                    let row = 5 + syms[y - 1][0];
-                    rc.dec_cdf4(&mut self.ci_edge[edge_base + row * 4 + p_idx], 7)?
-                } else {
-                    let pred_rk =
-                        med_u32(ranks[y][x - 1], ranks[y - 1][x], ranks[y - 1][x - 1]) as usize;
-                    let ctx = syms[y - 1][x - 1] * 16 + syms[y - 1][x] * 4 + syms[y][x - 1];
-                    rc.dec_cdf4(&mut self.ci_inner[inner_base + pred_rk * 64 + ctx], 7)?
-                };
-                syms[y][x] = sym;
-                vals[y][x] = pal[sym] as u32;
-                ranks[y][x] = rank[sym] as u32;
-            }
+        // (0, 0)
+        let s00 = rc.dec_cdf4(&mut self.ci_edge[edge_base + argmin_u8_4(&pal, l_edge[0])], 7)?;
+        syms[0][0] = s00;
+        let mut prev_val = pal[s00] as u32;
+        let mut col0_val = prev_val;
+        ranks[0][0] = rank[s00] as u32;
+        out |= s00 as u32;
+
+        // Row 0, x = 1..4
+        for x in 1..4 {
+            let pred = med_u32(prev_val, t_edge[x], t_edge[x - 1]);
+            let p_idx = argmin_u8_4(&pal, pred);
+            let row = 1 + syms[0][x - 1];
+            let s = rc.dec_cdf4(&mut self.ci_edge[edge_base + row * 4 + p_idx], 7)?;
+            syms[0][x] = s;
+            prev_val = pal[s] as u32;
+            ranks[0][x] = rank[s] as u32;
+            out |= (s as u32) << (x * 2);
         }
 
-        let mut out = 0u32;
-        for y in 0..4 {
-            for x in 0..4 {
-                let bit_off = (y * 4 + x) * 2;
-                out |= (syms[y][x] as u32) << bit_off;
+        // Rows 1..4
+        for y in 1..4 {
+            // x = 0
+            let pred = med_u32(l_edge[y], col0_val, l_edge[y - 1]);
+            let p_idx = argmin_u8_4(&pal, pred);
+            let row = 5 + syms[y - 1][0];
+            let s0 = rc.dec_cdf4(&mut self.ci_edge[edge_base + row * 4 + p_idx], 7)?;
+            syms[y][0] = s0;
+            col0_val = pal[s0] as u32;
+            ranks[y][0] = rank[s0] as u32;
+            out |= (s0 as u32) << (y * 8);
+
+            // x = 1..4 (interior, no argmin!)
+            for x in 1..4 {
+                let pred_rk =
+                    med_u32(ranks[y][x - 1], ranks[y - 1][x], ranks[y - 1][x - 1]) as usize;
+                let ctx = syms[y - 1][x - 1] * 16 + syms[y - 1][x] * 4 + syms[y][x - 1];
+                let s = rc.dec_cdf4(&mut self.ci_inner[inner_base + pred_rk * 64 + ctx], 7)?;
+                syms[y][x] = s;
+                ranks[y][x] = rank[s] as u32;
+                out |= (s as u32) << ((y * 4 + x) * 2);
             }
         }
         Ok(out)
