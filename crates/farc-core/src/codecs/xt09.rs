@@ -180,7 +180,9 @@ pub fn decode_xt09(h: &dyn PartRestorer, input: &mut dyn Read, output: &mut dyn 
     let workers = std::env::var("FARC_XT_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        })
         .clamp(1, 64);
     let queue = Queue::default();
     std::thread::scope(|scope| {

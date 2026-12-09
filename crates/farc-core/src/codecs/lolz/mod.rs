@@ -1360,6 +1360,8 @@ impl CodecDecoder for LolzCodec {
         }
 
         // Streaming mtt1 worker pool: reader -> bounded work queue -> N workers -> ordered writer.
+        // Cap default workers at 8 and in-flight chunks at `workers + 2` (instead of 2x)
+        // so 512 MiB chunks don't pile up in RAM while still keeping all workers fed.
         let workers = std::env::var("FARC_LOLZ_THREADS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1391,6 +1393,9 @@ impl CodecDecoder for LolzCodec {
                         break;
                     };
                     let res = decode_mtt1_chunk(hdr_ref, &rc_data, &raw_data);
+                    // Free compressed input buffers before potentially blocking on tx_d.send().
+                    drop(rc_data);
+                    drop(raw_data);
                     if tx_d.send((seq, res)).is_err() {
                         break;
                     }
@@ -1407,8 +1412,8 @@ impl CodecDecoder for LolzCodec {
             let mut preloaded = std::collections::VecDeque::from([first, second.unwrap()]);
 
             while !eof || next_out < next_in {
-                // Feed workers without blocking if outputs are ready to be drained.
-                while !eof && (next_in - next_out) < workers * 2 {
+                // Feed workers first so they never starve while writing 512 MiB downstream.
+                while !eof && (next_in - next_out) < workers + 4 {
                     let next_chunk = if let Some(c) = preloaded.pop_front() {
                         Some(c)
                     } else {

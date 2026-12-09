@@ -104,7 +104,7 @@ struct FlatBucket {
     /// Lazy 16-byte sub-chain (1-based indices into `pos`, 0 = none).
     /// Built ONLY when `find_match` actually searches `best_len >= 15` on a huge bucket (>= 256).
     indexed16: bool,
-    head16_tbl: Box<[u16; SUB16_SIZE]>,
+    head16_tbl: Option<Box<[u16; SUB16_SIZE]>>,
     prev16: Vec<u16>,
 }
 
@@ -114,7 +114,7 @@ impl FlatBucket {
             pos: Vec::with_capacity(cap),
             head8: Vec::with_capacity(cap),
             indexed16: false,
-            head16_tbl: vec![0u16; SUB16_SIZE].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!()),
+            head16_tbl: None,
             prev16: Vec::new(),
         }
     }
@@ -133,11 +133,12 @@ impl FlatBucket {
         self.pos.push(p);
         self.head8.push(h8);
         if self.indexed16 && idx < 65535 {
+            let tbl = self.head16_tbl.as_mut().unwrap();
             let slot1 = (idx + 1) as u16;
             let h8_hi = if abs_pos + 8 < data.len() { load64_safe(data, abs_pos + 8) } else { 0 };
             let b16 = hash16_sub(h8, h8_hi);
-            self.prev16.push(self.head16_tbl[b16]);
-            self.head16_tbl[b16] = slot1;
+            self.prev16.push(tbl[b16]);
+            tbl[b16] = slot1;
         }
     }
     #[cold]
@@ -145,7 +146,10 @@ impl FlatBucket {
         if self.indexed16 {
             return;
         }
-        self.head16_tbl.fill(0);
+        let tbl = self.head16_tbl.get_or_insert_with(|| {
+            vec![0u16; SUB16_SIZE].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+        });
+        tbl.fill(0);
         let n = self.pos.len().min(65535);
         self.prev16.clear();
         self.prev16.reserve(n);
@@ -155,8 +159,8 @@ impl FlatBucket {
             let abs_pos = (self.pos[idx] as u32).wrapping_add(shift) as usize;
             let h8_hi = if abs_pos + 8 < data.len() { load64_safe(data, abs_pos + 8) } else { 0 };
             let b16 = hash16_sub(h8, h8_hi);
-            self.prev16.push(self.head16_tbl[b16]);
-            self.head16_tbl[b16] = slot1;
+            self.prev16.push(tbl[b16]);
+            tbl[b16] = slot1;
         }
         self.indexed16 = true;
     }
@@ -862,7 +866,7 @@ impl<'a> TokenPredictor<'a> {
                 let mut target4 = load32(d, input + off);
                 let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
                 let b16 = hash16_sub(target_h8, target_h8_hi);
-                let mut i = bucket.head16_tbl[b16] as usize;
+                let mut i = bucket.head16_tbl.as_ref().unwrap()[b16] as usize;
                 while i > start_bound {
                     let idx = i - 1;
                     if idx < rest_end && h8_all[idx] == target_h8 {
@@ -970,7 +974,7 @@ impl<'a> TokenPredictor<'a> {
                 let h8_all = bucket.head8.as_slice();
                 let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
                 let b16 = hash16_sub(target_h8, target_h8_hi);
-                let mut ii = bucket.head16_tbl[b16] as usize;
+                let mut ii = bucket.head16_tbl.as_ref().unwrap()[b16] as usize;
                 while ii > start_bound {
                     let idx = ii - 1;
                     if idx < cur_upper && h8_all[idx] == target_h8 {
@@ -1030,7 +1034,7 @@ impl<'a> TokenPredictor<'a> {
                                         let h8_all = bucket.head8.as_slice();
                                         let target_h8_hi = if input + 8 < d.len() { load64_safe(d, input + 8) } else { 0 };
                                         let b16 = hash16_sub(target_h8, target_h8_hi);
-                                        let mut ii = bucket.head16_tbl[b16] as usize;
+                                        let mut ii = bucket.head16_tbl.as_ref().unwrap()[b16] as usize;
                                         while ii > start_bound {
                                             let idx = ii - 1;
                                             if idx < cur_upper && h8_all[idx] == target_h8 {
