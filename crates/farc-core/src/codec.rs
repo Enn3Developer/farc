@@ -5,7 +5,9 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, RzCodec, SrepCodec};
+use crate::codecs::{
+    DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, RzCodec, SrepCodec, XToolCodec,
+};
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
 
@@ -209,6 +211,11 @@ impl CodecRegistry {
         registry.register(rz.clone());
         registry.register_alias("rzs", rz.clone());
         registry.register_alias("rzw", rz);
+        let xtool = Arc::new(XToolCodec);
+        registry.register(xtool.clone());
+        for alias in ["xtl", "xt2", "xt2p", "xt3", "xt3p", "xt3zp", "xt3azp"] {
+            registry.register_alias(alias, xtool.clone());
+        }
         let weak_map = Arc::downgrade(&registry.codecs);
         registry.register(Arc::new(FourByFourCodec::new(weak_map)));
         registry

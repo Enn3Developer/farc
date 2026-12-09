@@ -31,9 +31,10 @@
 - [x] **CRC-32 custom slice-by-8**: accelerati i polinomi custom (es. `0x0895171B`) con tabella slice-by-8 condivisa via `Arc` (`584 MiB/s -> 2.637 MiB/s`, **4.5× più veloce**).
 - [x] **SREP RAM limiter & spillover su disco (`--ram-limit-mb`)**: budget RAM configurabile con spillover automatico su file temporaneo RAII sia per Future-LZ v3 che per IO-LZ v1/v2.
 - [x] **Pool di buffer riusabili nella pipeline**: `PipeWriter`/`PipeReader` riciclano i chunk da 256 KiB tramite canale di ritorno (zero allocazioni per chunk a regime).
-- [ ] **SREP Index-LZ v4 & block hash verification**: supporto al formato seekable v4 e verifica opzionale dei checksum di blocco SREP (VMAC / Blake2 / MD5).
+- [x] **SREP Index-LZ v4**: supporto al formato v4 con spooling trasparente RAM/spillover del footer/tabella match e riutilizzo del motore Future-LZ (`codecs/srep.rs`).
+- [ ] **SREP block hash verification**: verifica opzionale dei checksum di blocco SREP (VMAC / Blake2 / MD5).
 - [ ] **LZMA1/LZMA2 nativo ad alte prestazioni**: valutare decoder C/SIMD opzionale (feature flag `fast-lzma` via `liblzma` / `lzma-rust2`) per velocizzare ulteriormente i blocchi LZMA grandi.
-- [ ] **Thread writer dedicato / I/O asincrono**: separare scrittura su SSD e calcolo CRC-32 in thread separati per sovrapporre CPU e NVMe sui file giganti.
+- [x] **Thread writer dedicato / I/O asincrono**: scrittura su SSD separata dal calcolo CRC-32 su thread dedicato (`std::thread::scope` + canali bounded con riciclo buffer da 256 KiB + cache directory create in `pipeline.rs`); su `fg-02.bin` (3,49 GiB) **8,13 s (439,0 MiB/s)** (+11,6% rispetto ai 9,07 s precedenti)!
 
 ### Codec nativi mancanti
 - [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
@@ -44,8 +45,11 @@
   - [x] Validato bit-a-bit (CRC-32 `0x0895171b`) **100% nativo senza Wine** su:
     - `fg-04.bin` (7,71 MiB, 9 file, `srep+dispack070+delta+rzs`): **134 ms** (prima 4,0 s con Wine — **30× più veloce**).
     - `fg-03.bin` (517,13 MiB, 5.229 file, `srep+dispack070+delta+rzs`): **7,14 s (72,4 MiB/s)**.
-    - `fg-02.bin` (**3,49 GiB**, 504 file `.fsb`, `srep:m3yf+4x4:b128mb:rzw` multi-thread): **9,07 s (393,5 MiB/s)**!
-- [ ] **`xtool` (`xt` / `xt3`)**: decoder nativo Rust per stream precompressi (zlib/lz4/zstd/oodle via `ooz`).
+    - `fg-02.bin` (**3,49 GiB**, 504 file `.fsb`, `srep:m3yf+4x4:b128mb:rzw` multi-thread): **8,13 s (439,0 MiB/s)**!
+- [x] **`xtool` (`XTL0` / `xt2` / `xt3` nativo in Rust, `codecs/xtool.rs`)**:
+  - [x] Container `XTL0` completo (header, risorse, LZMA/raw, SREP dedup interno `store_dd`, `DecChunk`, `TStreamHeader` 18B, `EXTENDED_STREAM`, `NESTED_STREAM` ricorsivo, `DUPLICATED_STREAM` ref-counted, gap copy).
+  - [x] Restorer nativi bit-exact **ZLib raw deflate** (`libz-sys` statico con `level`/`windowBits`/`memLevel` esatti) e **Zstd** (`zstd` con `compressionLevel`/`windowLog`).
+  - [ ] Estensioni XTool opzionali: LZ4/Oodle (`ooz`) e `preflate` compatibile `preflate_dll.dll` (attualmente gestibili tramite `--arc-ini` / Wine).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
 - [ ] **`mm` (multimedia) / `ppmd`**: codec FreeArc legacy per massima compatibilità con `.arc` storici.

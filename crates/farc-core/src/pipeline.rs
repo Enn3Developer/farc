@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,8 +283,19 @@ fn safe_join(root: &Path, archive_path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Number of commands queued between the reader/CRC thread and the dedicated disk writer thread.
+const DISK_WRITER_QUEUE_BOUND: usize = 32;
+
+/// Command sent from the solid-block reader/CRC thread to the dedicated disk writer thread.
+enum DiskCmd {
+    CreateDir(PathBuf),
+    OpenFile { path: PathBuf, size: u64 },
+    Write(Vec<u8>),
+    CloseFile,
+}
+
 /// Consumes a decompressed solid-block stream and slices it into individual files on disk,
-/// verifying each file's CRC-32 on the fly.
+/// verifying each file's CRC-32 on the fly while overlapping disk I/O on a dedicated writer thread.
 fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
     stream: &mut R,
     files: &[&FileEntry],
@@ -294,116 +306,241 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
     start_time: Instant,
     on_event: &mut F,
 ) -> Result<(usize, usize, usize)> {
-    let mut files_extracted = 0usize;
-    let mut files_skipped = 0usize;
-    let mut dirs_created = 0usize;
-    let mut io_buf = vec![0u8; PIPE_CHUNK_SIZE];
-    let mut last_progress = Instant::now();
+    std::thread::scope(|scope| {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DiskCmd>(DISK_WRITER_QUEUE_BOUND);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DISK_WRITER_QUEUE_BOUND);
 
-    for entry in files {
-        if is_cancelled(&options.cancel) {
-            return Err(FarcError::Cancelled);
-        }
+        let writer_handle = scope.spawn(move || -> Result<()> {
+            let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut current_file: Option<File> = None;
+            let mut staged: Vec<u8> = Vec::with_capacity(PIPE_CHUNK_SIZE);
 
-        let dest_path = safe_join(&options.output_dir, &entry.path)?;
-        let selected = should_extract_path(&entry.path, options);
+            let flush_staged =
+                |file: &mut Option<File>, staged: &mut Vec<u8>| -> io::Result<()> {
+                    if !staged.is_empty() {
+                        if let Some(f) = file.as_mut() {
+                            f.write_all(staged)?;
+                        }
+                        staged.clear();
+                    }
+                    Ok(())
+                };
 
-        if entry.is_dir {
-            if selected {
-                fs::create_dir_all(&dest_path)?;
-                dirs_created += 1;
-            }
-            continue;
-        }
-
-        let already_exists = selected
-            && options.skip_existing
-            && fs::metadata(&dest_path)
-                .map(|m| m.is_file() && m.len() == entry.size)
-                .unwrap_or(false);
-
-        let write_this_file = selected && !already_exists;
-
-        let mut writer = if write_this_file {
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let file = File::create(&dest_path)?;
-            if entry.size > 0 {
-                let _ = file.set_len(entry.size);
-            }
-            Some(BufWriter::with_capacity(PIPE_CHUNK_SIZE, file))
-        } else {
-            None
-        };
-
-        let mut crc_acc: Option<StreamingCrc32> = if write_this_file && options.verify_crc {
-            hasher.map(Crc32Hasher::streaming)
-        } else {
-            None
-        };
-
-        let mut remaining = entry.size;
-        while remaining > 0 {
-            if is_cancelled(&options.cancel) {
-                return Err(FarcError::Cancelled);
-            }
-            let want = (remaining as usize).min(io_buf.len());
-            let n = stream.read(&mut io_buf[..want])?;
-            if n == 0 {
-                return Err(FarcError::UnexpectedEof("solid data block stream"));
-            }
-            let chunk = &io_buf[..n];
-            if let Some(ref mut w) = writer {
-                w.write_all(chunk)?;
-            }
-            if let Some(ref mut acc) = crc_acc {
-                acc.update(chunk);
-            }
-            remaining -= n as u64;
-            *bytes_written_so_far += n as u64;
-
-            if last_progress.elapsed() >= Duration::from_millis(100) {
-                let elapsed_s = start_time.elapsed().as_secs_f64().max(1e-6);
-                let mb_s = (*bytes_written_so_far as f64 / (1024.0 * 1024.0)) / elapsed_s;
-                on_event(ProgressEvent::Progress {
-                    bytes_read: *bytes_written_so_far,
-                    bytes_written: *bytes_written_so_far,
-                    total_bytes: Some(total_archive_orig),
-                    throughput_mb_s: mb_s,
-                });
-                last_progress = Instant::now();
-            }
-        }
-
-        if let Some(mut w) = writer {
-            w.flush()?;
-
-            let crc_verified = if let Some(acc) = crc_acc {
-                let actual = acc.finalize();
-                if actual != entry.crc32 {
-                    return Err(FarcError::CrcMismatch {
-                        expected: entry.crc32,
-                        actual,
-                    });
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    DiskCmd::CreateDir(dir) => {
+                        if created_dirs.insert(dir.clone()) {
+                            fs::create_dir_all(&dir)?;
+                        }
+                    }
+                    DiskCmd::OpenFile { path, size } => {
+                        flush_staged(&mut current_file, &mut staged)?;
+                        if let Some(parent) = path.parent()
+                            && !parent.as_os_str().is_empty()
+                            && !created_dirs.contains(parent)
+                        {
+                            fs::create_dir_all(parent)?;
+                            created_dirs.insert(parent.to_path_buf());
+                        }
+                        let file = File::create(&path)?;
+                        if size > 0 {
+                            let _ = file.set_len(size);
+                        }
+                        current_file = Some(file);
+                    }
+                    DiskCmd::Write(buf) => {
+                        if let Some(f) = current_file.as_mut() {
+                            if staged.is_empty() && buf.len() >= PIPE_CHUNK_SIZE / 2 {
+                                f.write_all(&buf)?;
+                            } else if staged.len() + buf.len() <= PIPE_CHUNK_SIZE {
+                                staged.extend_from_slice(&buf);
+                            } else {
+                                if !staged.is_empty() {
+                                    f.write_all(&staged)?;
+                                    staged.clear();
+                                }
+                                if buf.len() >= PIPE_CHUNK_SIZE / 2 {
+                                    f.write_all(&buf)?;
+                                } else {
+                                    staged.extend_from_slice(&buf);
+                                }
+                            }
+                        }
+                        if buf.capacity() >= PIPE_CHUNK_SIZE {
+                            let _ = recycle_tx.try_send(buf);
+                        }
+                    }
+                    DiskCmd::CloseFile => {
+                        flush_staged(&mut current_file, &mut staged)?;
+                        if let Some(mut f) = current_file.take() {
+                            f.flush()?;
+                        }
+                    }
                 }
-                true
-            } else {
-                false
-            };
+            }
 
-            files_extracted += 1;
-            on_event(ProgressEvent::FileExtracted {
-                path: entry.path.clone(),
-                size: entry.size,
-                crc_verified,
+            flush_staged(&mut current_file, &mut staged)?;
+            if let Some(mut f) = current_file.take() {
+                f.flush()?;
+            }
+            Ok(())
+        });
+
+        let mut files_extracted = 0usize;
+        let mut files_skipped = 0usize;
+        let mut dirs_created = 0usize;
+        let mut skip_buf = vec![0u8; PIPE_CHUNK_SIZE];
+        let mut last_progress = Instant::now();
+        let mut writer_disconnected = false;
+
+        let reader_res: Result<()> = (|| {
+            for entry in files {
+                if is_cancelled(&options.cancel) {
+                    return Err(FarcError::Cancelled);
+                }
+
+                let dest_path = safe_join(&options.output_dir, &entry.path)?;
+                let selected = should_extract_path(&entry.path, options);
+
+                if entry.is_dir {
+                    if selected {
+                        if cmd_tx.send(DiskCmd::CreateDir(dest_path)).is_err() {
+                            writer_disconnected = true;
+                            return Ok(());
+                        }
+                        dirs_created += 1;
+                    }
+                    continue;
+                }
+
+                let already_exists = selected
+                    && options.skip_existing
+                    && fs::metadata(&dest_path)
+                        .map(|m| m.is_file() && m.len() == entry.size)
+                        .unwrap_or(false);
+
+                let write_this_file = selected && !already_exists;
+
+                if write_this_file
+                    && cmd_tx
+                        .send(DiskCmd::OpenFile {
+                            path: dest_path,
+                            size: entry.size,
+                        })
+                        .is_err()
+                {
+                    writer_disconnected = true;
+                    return Ok(());
+                }
+
+                let mut crc_acc: Option<StreamingCrc32> = if write_this_file && options.verify_crc {
+                    hasher.map(Crc32Hasher::streaming)
+                } else {
+                    None
+                };
+
+                let mut remaining = entry.size;
+                while remaining > 0 {
+                    if is_cancelled(&options.cancel) {
+                        return Err(FarcError::Cancelled);
+                    }
+                    let want = (remaining as usize).min(PIPE_CHUNK_SIZE);
+
+                    let n = if write_this_file {
+                        let mut buf = recycle_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(PIPE_CHUNK_SIZE));
+                        buf.resize(want, 0);
+                        let n = stream.read(&mut buf[..want])?;
+                        if n == 0 {
+                            return Err(FarcError::UnexpectedEof("solid data block stream"));
+                        }
+                        buf.truncate(n);
+                        if let Some(ref mut acc) = crc_acc {
+                            acc.update(&buf);
+                        }
+                        if cmd_tx.send(DiskCmd::Write(buf)).is_err() {
+                            writer_disconnected = true;
+                            return Ok(());
+                        }
+                        n
+                    } else {
+                        let n = stream.read(&mut skip_buf[..want])?;
+                        if n == 0 {
+                            return Err(FarcError::UnexpectedEof("solid data block stream"));
+                        }
+                        n
+                    };
+
+                    remaining -= n as u64;
+                    *bytes_written_so_far += n as u64;
+
+                    if last_progress.elapsed() >= Duration::from_millis(100) {
+                        let elapsed_s = start_time.elapsed().as_secs_f64().max(1e-6);
+                        let mb_s = (*bytes_written_so_far as f64 / (1024.0 * 1024.0)) / elapsed_s;
+                        on_event(ProgressEvent::Progress {
+                            bytes_read: *bytes_written_so_far,
+                            bytes_written: *bytes_written_so_far,
+                            total_bytes: Some(total_archive_orig),
+                            throughput_mb_s: mb_s,
+                        });
+                        last_progress = Instant::now();
+                    }
+                }
+
+                if write_this_file {
+                    if cmd_tx.send(DiskCmd::CloseFile).is_err() {
+                        writer_disconnected = true;
+                        return Ok(());
+                    }
+
+                    let crc_verified = if let Some(acc) = crc_acc {
+                        let actual = acc.finalize();
+                        if actual != entry.crc32 {
+                            return Err(FarcError::CrcMismatch {
+                                expected: entry.crc32,
+                                actual,
+                            });
+                        }
+                        true
+                    } else {
+                        false
+                    };
+
+                    files_extracted += 1;
+                    on_event(ProgressEvent::FileExtracted {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        crc_verified,
+                    });
+                } else {
+                    files_skipped += 1;
+                }
+            }
+            Ok(())
+        })();
+
+        // Close the command channel so the writer thread flushes and exits cleanly.
+        drop(cmd_tx);
+        let writer_res = match writer_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "disk writer thread panicked".to_string(),
+            }),
+        };
+
+        reader_res?;
+        writer_res?;
+        if writer_disconnected {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "disk writer thread exited unexpectedly".to_string(),
             });
-        } else {
-            files_skipped += 1;
         }
-    }
 
-    Ok((files_extracted, files_skipped, dirs_created))
+        Ok((files_extracted, files_skipped, dirs_created))
+    })
 }
 
 /// Extract all solid blocks of an already-opened FreeArc archive using a multi-threaded

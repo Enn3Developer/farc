@@ -14,7 +14,9 @@ pub const SREP_SIGNATURE: u32 = 0x5045_5253;
 const SREP_FORMAT_VERSION1: u32 = 1; // IO-LZ, rounded matches
 const _SREP_FORMAT_VERSION2: u32 = 2; // IO-LZ, unrounded matches
 const SREP_FORMAT_VERSION3: u32 = 3; // Future-LZ (e.g. `srep:m3f` / `srep:m3yf`)
-const SREP_FORMAT_VERSION4: u32 = 4; // Index-LZ (requires seekable footer)
+const SREP_FORMAT_VERSION4: u32 = 4; // Index-LZ (footer-indexed Future-LZ)
+const SREP_FOOTER_VERSION1: u32 = 1;
+const INDEX_LZ_FOOTER_SIZE: usize = 24; // 6 x u32
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -266,6 +268,185 @@ fn decode_stat_match(
     }
 }
 
+/// Shared Future-LZ / Index-LZ state machine with transparent RAM-to-disk spillover.
+struct FutureLzState {
+    heap: BinaryHeap<FutureMatch>,
+    ram_used: u64,
+    spill: Option<SpillFile>,
+    ram_limit_bytes: Option<u64>,
+}
+
+impl FutureLzState {
+    fn new(ram_limit_bytes: Option<u64>) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            ram_used: 0,
+            spill: None,
+            ram_limit_bytes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block(
+        &mut self,
+        block_start: u64,
+        orig_size: usize,
+        stats: &[u32],
+        lit_buf: &[u8],
+        out_buf: &mut Vec<u8>,
+        base_len: u64,
+        round_matches: bool,
+        stats_per_match: usize,
+    ) -> Result<()> {
+        let block_end = block_start + orig_size as u64;
+        out_buf.resize(orig_size, 0);
+
+        // Pass 1: register intra-block matches (dest < block_end).
+        let mut cursor = 0usize;
+        let mut block_pos = block_start;
+        while stats.len().saturating_sub(cursor) >= stats_per_match {
+            let (_lit, src, dest, len) = decode_stat_match(
+                stats,
+                &mut cursor,
+                true,
+                round_matches,
+                base_len,
+                block_pos,
+            );
+            if src < block_pos
+                || src >= block_end
+                || (len as u64) > block_end - src
+                || dest <= src
+            {
+                return Err(FarcError::CorruptedBlock {
+                    offset: block_start,
+                    reason: format!(
+                        "invalid SREP Future-LZ match (src={src}, dest={dest}, len={len})"
+                    ),
+                });
+            }
+            if dest < block_end {
+                self.heap.push(FutureMatch {
+                    dest,
+                    src,
+                    len,
+                    saved: SavedMatch::IntraBlock,
+                });
+            }
+            block_pos = src;
+        }
+
+        // Pass 2: materialize all matches with dest < block_end in ascending dest order.
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        while let Some(top) = self.heap.peek() {
+            if top.dest >= block_end {
+                break;
+            }
+            let m = self.heap.pop().unwrap();
+            let cur_abs = block_start + out_pos as u64;
+            if m.dest < cur_abs {
+                return Err(FarcError::CorruptedBlock {
+                    offset: cur_abs,
+                    reason: format!(
+                        "overlapping SREP Future-LZ dest {} < current {}",
+                        m.dest, cur_abs
+                    ),
+                });
+            }
+            let lit_len = (m.dest - cur_abs) as usize;
+            if in_pos + lit_len > lit_buf.len() || out_pos + lit_len + m.len > out_buf.len() {
+                return Err(FarcError::CorruptedBlock {
+                    offset: cur_abs,
+                    reason: "SREP Future-LZ literal/match overflow".to_string(),
+                });
+            }
+
+            out_buf[out_pos..out_pos + lit_len]
+                .copy_from_slice(&lit_buf[in_pos..in_pos + lit_len]);
+            in_pos += lit_len;
+            out_pos += lit_len;
+
+            match m.saved {
+                SavedMatch::IntraBlock => {
+                    let local_src = (m.src - block_start) as usize;
+                    copy_lz_within(out_buf, local_src, out_pos, m.len);
+                }
+                SavedMatch::InRam(saved_bytes) => {
+                    self.ram_used = self.ram_used.saturating_sub(saved_bytes.len() as u64);
+                    out_buf[out_pos..out_pos + m.len].copy_from_slice(&saved_bytes);
+                }
+                SavedMatch::Spilled { offset } => {
+                    let spill = self.spill.as_mut().ok_or_else(|| FarcError::CorruptedBlock {
+                        offset: cur_abs,
+                        reason: "SREP spillover file missing".to_string(),
+                    })?;
+                    spill.read_at(offset, &mut out_buf[out_pos..out_pos + m.len])?;
+                }
+            }
+            out_pos += m.len;
+        }
+
+        // Trailing literals to end of block.
+        let rem_in = lit_buf.len() - in_pos;
+        let rem_out = out_buf.len() - out_pos;
+        if rem_in != rem_out {
+            return Err(FarcError::CorruptedBlock {
+                offset: block_start,
+                reason: format!(
+                    "SREP Future-LZ trailing length mismatch (in={rem_in}, out={rem_out})"
+                ),
+            });
+        }
+        out_buf[out_pos..].copy_from_slice(&lit_buf[in_pos..]);
+
+        // Pass 3: save match bytes for matches destined for future blocks (dest >= block_end),
+        // spilling transparently to disk if `ram_limit_bytes` would be exceeded.
+        let mut cursor = 0usize;
+        let mut block_pos = block_start;
+        while stats.len().saturating_sub(cursor) >= stats_per_match {
+            let (_lit, src, dest, len) = decode_stat_match(
+                stats,
+                &mut cursor,
+                true,
+                round_matches,
+                base_len,
+                block_pos,
+            );
+            if dest >= block_end {
+                let local_src = (src - block_start) as usize;
+                let match_slice = &out_buf[local_src..local_src + len];
+                let fits_ram = self
+                    .ram_limit_bytes
+                    .map(|lim| self.ram_used.saturating_add(len as u64) <= lim)
+                    .unwrap_or(true);
+
+                let saved = if fits_ram {
+                    self.ram_used += len as u64;
+                    SavedMatch::InRam(match_slice.to_vec())
+                } else {
+                    let spill = match self.spill.as_mut() {
+                        Some(s) => s,
+                        None => self.spill.insert(SpillFile::create()?),
+                    };
+                    let offset = spill.append(match_slice)?;
+                    SavedMatch::Spilled { offset }
+                };
+
+                self.heap.push(FutureMatch {
+                    dest,
+                    src,
+                    len,
+                    saved,
+                });
+            }
+            block_pos = src;
+        }
+
+        Ok(())
+    }
+}
+
 impl CodecDecoder for SrepCodec {
     fn info(&self) -> CodecInfo {
         CodecInfo {
@@ -312,13 +493,7 @@ impl CodecDecoder for SrepCodec {
         };
         let base_len = header[3] as u64;
 
-        if format_version == SREP_FORMAT_VERSION4 {
-            return Err(FarcError::UnsupportedCodec(
-                "srep (Index-LZ v4 requires seekable footer; use Future-LZ v3 / IO-LZ v1-v2)"
-                    .to_string(),
-            ));
-        }
-        if !(SREP_FORMAT_VERSION1..=SREP_FORMAT_VERSION3).contains(&format_version) {
+        if !(SREP_FORMAT_VERSION1..=SREP_FORMAT_VERSION4).contains(&format_version) {
             return Err(FarcError::CorruptedBlock {
                 offset: 0,
                 reason: format!("unsupported SREP format version {format_version}"),
@@ -331,14 +506,153 @@ impl CodecDecoder for SrepCodec {
             input.read_exact(&mut seed)?;
         }
 
+        // Index-LZ (v4): spool the body (RAM up to ram_limit_bytes, then RAII SpillFile),
+        // read the trailing match index + footer, then run the Future-LZ decoder per block.
+        if format_version == SREP_FORMAT_VERSION4 {
+            let mut spool = IoHistory::new(self.ram_limit_bytes);
+            let mut tmp = vec![0u8; 256 * 1024];
+            loop {
+                let n = input.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                spool.append(&tmp[..n])?;
+            }
+            let body_len = spool.total_len;
+            if body_len < INDEX_LZ_FOOTER_SIZE as u64 {
+                return Err(FarcError::UnexpectedEof("SREP Index-LZ v4 footer"));
+            }
+
+            let mut footer_raw = [0u8; INDEX_LZ_FOOTER_SIZE];
+            spool.read_range(body_len - INDEX_LZ_FOOTER_SIZE as u64, &mut footer_raw)?;
+            let mut footer = [0u32; 6];
+            for (i, c) in footer_raw.chunks_exact(4).enumerate() {
+                footer[i] = u32::from_le_bytes(c.try_into().unwrap());
+            }
+
+            if footer[4] != !SREP_SIGNATURE || footer[5] != !header[0] {
+                return Err(FarcError::CorruptedBlock {
+                    offset: body_len - INDEX_LZ_FOOTER_SIZE as u64,
+                    reason: "invalid SREP Index-LZ v4 footer signature".to_string(),
+                });
+            }
+            let footer_version = footer[3] & 0xFF;
+            if footer_version != SREP_FOOTER_VERSION1 {
+                return Err(FarcError::CorruptedBlock {
+                    offset: body_len - INDEX_LZ_FOOTER_SIZE as u64,
+                    reason: format!("unsupported SREP Index-LZ footer version {footer_version}"),
+                });
+            }
+
+            let stat_size = (footer[0] as u64) | ((footer[1] as u64) << 32);
+            let footer_size = footer[2] as u64;
+            if footer_size < INDEX_LZ_FOOTER_SIZE as u64
+                || !(footer_size - INDEX_LZ_FOOTER_SIZE as u64).is_multiple_of(4)
+                || !stat_size.is_multiple_of(4)
+                || stat_size.saturating_add(footer_size) > body_len
+            {
+                return Err(FarcError::CorruptedBlock {
+                    offset: body_len - INDEX_LZ_FOOTER_SIZE as u64,
+                    reason: format!(
+                        "invalid SREP Index-LZ v4 footer geometry (stat_size={stat_size}, footer_size={footer_size}, body_len={body_len})"
+                    ),
+                });
+            }
+
+            let total_blocks = ((footer_size - INDEX_LZ_FOOTER_SIZE as u64) / 4) as usize;
+            let stat_offset = body_len - footer_size - stat_size;
+            let block_list_offset = body_len - footer_size;
+
+            let mut all_stats_raw = vec![0u8; stat_size as usize];
+            if !all_stats_raw.is_empty() {
+                spool.read_range(stat_offset, &mut all_stats_raw)?;
+            }
+            let all_stats: Vec<u32> = all_stats_raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let mut block_stat_sizes_raw = vec![0u8; total_blocks * 4];
+            if !block_stat_sizes_raw.is_empty() {
+                spool.read_range(block_list_offset, &mut block_stat_sizes_raw)?;
+            }
+            let block_stat_sizes: Vec<usize> = block_stat_sizes_raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize)
+                .collect();
+
+            let mut future = FutureLzState::new(self.ram_limit_bytes);
+            let mut total_written = 0u64;
+            let mut spool_pos = 0u64;
+            let mut stat_word_pos = 0usize;
+            let mut lit_buf: Vec<u8> = Vec::new();
+            let mut out_buf: Vec<u8> = Vec::new();
+            let mut blk_hdr_raw = [0u8; 12];
+
+            for &blk_stat_bytes in &block_stat_sizes {
+                if !blk_stat_bytes.is_multiple_of(4) {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: total_written,
+                        reason: format!(
+                            "SREP Index-LZ v4 block stat_size ({blk_stat_bytes}) is not a multiple of 4"
+                        ),
+                    });
+                }
+                let blk_stat_words = blk_stat_bytes / 4;
+                if stat_word_pos + blk_stat_words > all_stats.len() {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: total_written,
+                        reason: "SREP Index-LZ v4 stat table truncated".to_string(),
+                    });
+                }
+
+                if spool_pos + 12 + hash_size as u64 > stat_offset {
+                    return Err(FarcError::UnexpectedEof("SREP Index-LZ v4 block header"));
+                }
+                spool.read_range(spool_pos, &mut blk_hdr_raw)?;
+                spool_pos += 12 + hash_size as u64;
+
+                let data_size = u32::from_le_bytes(blk_hdr_raw[0..4].try_into().unwrap()) as usize;
+                let orig_size = u32::from_le_bytes(blk_hdr_raw[4..8].try_into().unwrap()) as usize;
+                let inline_stat_size =
+                    u32::from_le_bytes(blk_hdr_raw[8..12].try_into().unwrap()) as u64;
+                spool_pos = spool_pos.saturating_add(inline_stat_size);
+
+                if spool_pos + data_size as u64 > stat_offset {
+                    return Err(FarcError::UnexpectedEof("SREP Index-LZ v4 block literals"));
+                }
+                lit_buf.resize(data_size, 0);
+                if data_size > 0 {
+                    spool.read_range(spool_pos, &mut lit_buf)?;
+                }
+                spool_pos += data_size as u64;
+
+                let stats = &all_stats[stat_word_pos..stat_word_pos + blk_stat_words];
+                stat_word_pos += blk_stat_words;
+
+                future.decode_block(
+                    total_written,
+                    orig_size,
+                    stats,
+                    &lit_buf,
+                    &mut out_buf,
+                    base_len,
+                    false,
+                    4,
+                )?;
+                output.write_all(&out_buf)?;
+                total_written += orig_size as u64;
+            }
+
+            return Ok(total_written);
+        }
+
         let round_matches = format_version == SREP_FORMAT_VERSION1;
         let future_lz = format_version == SREP_FORMAT_VERSION3;
         let stats_per_match = if round_matches { 3usize } else { 4usize };
 
         let mut total_written = 0u64;
-        let mut future_heap: BinaryHeap<FutureMatch> = BinaryHeap::new();
-        let mut future_ram_used: u64 = 0;
-        let mut future_spill: Option<SpillFile> = None;
+        let mut future = FutureLzState::new(self.ram_limit_bytes);
         let mut io_history = IoHistory::new(self.ram_limit_bytes);
         let mut hash_discard = vec![0u8; hash_size];
         let mut stat_raw: Vec<u8> = Vec::new();
@@ -351,7 +665,7 @@ impl CodecDecoder for SrepCodec {
             if got == 0 {
                 break;
             }
-            if got >= 8 && blk_hdr[0] == 0 && blk_hdr[1] == 0 && future_heap.is_empty() {
+            if got >= 8 && blk_hdr[0] == 0 && blk_hdr[1] == 0 && future.heap.is_empty() {
                 break;
             }
             if got < 12 {
@@ -365,7 +679,7 @@ impl CodecDecoder for SrepCodec {
             let orig_size = blk_hdr[1] as usize;
             let stat_size = blk_hdr[2] as usize;
 
-            if stat_size % 4 != 0 {
+            if !stat_size.is_multiple_of(4) {
                 return Err(FarcError::CorruptedBlock {
                     offset: total_written,
                     reason: format!("SREP stat_size ({stat_size}) is not a multiple of 4"),
@@ -384,157 +698,22 @@ impl CodecDecoder for SrepCodec {
 
             let block_start = total_written;
             let block_end = block_start + orig_size as u64;
-            out_buf.resize(orig_size, 0);
 
             if future_lz {
-                // Pass 1: register intra-block matches (dest < block_end).
-                let mut cursor = 0usize;
-                let mut block_pos = block_start;
-                while stats.len().saturating_sub(cursor) >= stats_per_match {
-                    let (_lit, src, dest, len) = decode_stat_match(
-                        &stats,
-                        &mut cursor,
-                        true,
-                        round_matches,
-                        base_len,
-                        block_pos,
-                    );
-                    if src < block_pos
-                        || src >= block_end
-                        || (len as u64) > block_end - src
-                        || dest <= src
-                    {
-                        return Err(FarcError::CorruptedBlock {
-                            offset: block_start,
-                            reason: format!(
-                                "invalid SREP Future-LZ match (src={src}, dest={dest}, len={len})"
-                            ),
-                        });
-                    }
-                    if dest < block_end {
-                        future_heap.push(FutureMatch {
-                            dest,
-                            src,
-                            len,
-                            saved: SavedMatch::IntraBlock,
-                        });
-                    }
-                    block_pos = src;
-                }
-
-                // Pass 2: materialize all matches with dest < block_end in ascending dest order.
-                let mut in_pos = 0usize;
-                let mut out_pos = 0usize;
-                while let Some(top) = future_heap.peek() {
-                    if top.dest >= block_end {
-                        break;
-                    }
-                    let m = future_heap.pop().unwrap();
-                    let cur_abs = block_start + out_pos as u64;
-                    if m.dest < cur_abs {
-                        return Err(FarcError::CorruptedBlock {
-                            offset: cur_abs,
-                            reason: format!(
-                                "overlapping SREP Future-LZ dest {} < current {}",
-                                m.dest, cur_abs
-                            ),
-                        });
-                    }
-                    let lit_len = (m.dest - cur_abs) as usize;
-                    if in_pos + lit_len > lit_buf.len() || out_pos + lit_len + m.len > out_buf.len()
-                    {
-                        return Err(FarcError::CorruptedBlock {
-                            offset: cur_abs,
-                            reason: "SREP Future-LZ literal/match overflow".to_string(),
-                        });
-                    }
-
-                    out_buf[out_pos..out_pos + lit_len]
-                        .copy_from_slice(&lit_buf[in_pos..in_pos + lit_len]);
-                    in_pos += lit_len;
-                    out_pos += lit_len;
-
-                    match m.saved {
-                        SavedMatch::IntraBlock => {
-                            let local_src = (m.src - block_start) as usize;
-                            copy_lz_within(&mut out_buf, local_src, out_pos, m.len);
-                        }
-                        SavedMatch::InRam(saved_bytes) => {
-                            future_ram_used = future_ram_used.saturating_sub(saved_bytes.len() as u64);
-                            out_buf[out_pos..out_pos + m.len].copy_from_slice(&saved_bytes);
-                        }
-                        SavedMatch::Spilled { offset } => {
-                            let spill = future_spill.as_mut().ok_or_else(|| {
-                                FarcError::CorruptedBlock {
-                                    offset: cur_abs,
-                                    reason: "SREP spillover file missing".to_string(),
-                                }
-                            })?;
-                            spill.read_at(offset, &mut out_buf[out_pos..out_pos + m.len])?;
-                        }
-                    }
-                    out_pos += m.len;
-                }
-
-                // Trailing literals to end of block.
-                let rem_in = lit_buf.len() - in_pos;
-                let rem_out = out_buf.len() - out_pos;
-                if rem_in != rem_out {
-                    return Err(FarcError::CorruptedBlock {
-                        offset: block_start,
-                        reason: format!(
-                            "SREP Future-LZ trailing length mismatch (in={rem_in}, out={rem_out})"
-                        ),
-                    });
-                }
-                out_buf[out_pos..].copy_from_slice(&lit_buf[in_pos..]);
-
-                // Pass 3: save match bytes for matches destined for future blocks (dest >= block_end),
-                // spilling transparently to disk if `ram_limit_bytes` would be exceeded.
-                let mut cursor = 0usize;
-                let mut block_pos = block_start;
-                while stats.len().saturating_sub(cursor) >= stats_per_match {
-                    let (_lit, src, dest, len) = decode_stat_match(
-                        &stats,
-                        &mut cursor,
-                        true,
-                        round_matches,
-                        base_len,
-                        block_pos,
-                    );
-                    if dest >= block_end {
-                        let local_src = (src - block_start) as usize;
-                        let match_slice = &out_buf[local_src..local_src + len];
-                        let fits_ram = self
-                            .ram_limit_bytes
-                            .map(|lim| future_ram_used.saturating_add(len as u64) <= lim)
-                            .unwrap_or(true);
-
-                        let saved = if fits_ram {
-                            future_ram_used += len as u64;
-                            SavedMatch::InRam(match_slice.to_vec())
-                        } else {
-                            let spill = match future_spill.as_mut() {
-                                Some(s) => s,
-                                None => future_spill.insert(SpillFile::create()?),
-                            };
-                            let offset = spill.append(match_slice)?;
-                            SavedMatch::Spilled { offset }
-                        };
-
-                        future_heap.push(FutureMatch {
-                            dest,
-                            src,
-                            len,
-                            saved,
-                        });
-                    }
-                    block_pos = src;
-                }
-
+                future.decode_block(
+                    block_start,
+                    orig_size,
+                    &stats,
+                    &lit_buf,
+                    &mut out_buf,
+                    base_len,
+                    round_matches,
+                    stats_per_match,
+                )?;
                 output.write_all(&out_buf)?;
             } else {
                 // IO-LZ (v1/v2)
+                out_buf.resize(orig_size, 0);
                 let mut cursor = 0usize;
                 let mut in_pos = 0usize;
                 let mut out_pos = 0usize;
@@ -671,5 +850,69 @@ mod tests {
             .unwrap();
         assert_eq!(written, expected.len() as u64);
         assert_eq!(output, expected);
+    }
+
+    fn build_two_block_index_lz_v4_stream() -> (Vec<u8>, Vec<u8>) {
+        let blk0_orig = b"AAAABBBBCCCCDDDD1111222233334444";
+        let blk1_orig = b"xxxxxxxxAAAABBBBCCCCDDDDyyyyyyyy";
+        let bulat_sig = 0x2605_1972u32;
+
+        let mut stream = Vec::new();
+        // Archive header (v4 = Index-LZ, hash_num = 0, base_len = 16)
+        stream.extend_from_slice(&bulat_sig.to_le_bytes());
+        stream.extend_from_slice(&SREP_SIGNATURE.to_le_bytes());
+        stream.extend_from_slice(&SREP_FORMAT_VERSION4.to_le_bytes());
+        stream.extend_from_slice(&16u32.to_le_bytes());
+
+        // Block 0: inline stat_size = 0, all 32 bytes literals
+        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(blk0_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(blk0_orig);
+
+        // Block 1: inline stat_size = 0, 16 bytes literals
+        let blk1_lits = b"xxxxxxxxyyyyyyyy";
+        stream.extend_from_slice(&(blk1_lits.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(blk1_orig.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(blk1_lits);
+
+        // Trailing stat table: Block 0 has 1 match (16 bytes), Block 1 has 0 matches
+        let stat0: [u32; 4] = [0, 40, 0, 0];
+        for w in stat0 {
+            stream.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // Block stat sizes array: [16, 0]
+        stream.extend_from_slice(&16u32.to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+
+        // Index-LZ footer (24 bytes): [stat_size_lo, stat_size_hi, footer_size, footer_ver, ~SREP, ~BULAT]
+        let footer_size = (INDEX_LZ_FOOTER_SIZE + 2 * 4) as u32;
+        stream.extend_from_slice(&16u32.to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(&footer_size.to_le_bytes());
+        stream.extend_from_slice(&SREP_FOOTER_VERSION1.to_le_bytes());
+        stream.extend_from_slice(&(!SREP_SIGNATURE).to_le_bytes());
+        stream.extend_from_slice(&(!bulat_sig).to_le_bytes());
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(blk0_orig);
+        expected.extend_from_slice(blk1_orig);
+        (stream, expected)
+    }
+
+    #[test]
+    fn decodes_srep_index_lz_v4_ram_and_spillover() {
+        let (stream, expected) = build_two_block_index_lz_v4_stream();
+        for limit in [None, Some(8)] {
+            let codec = SrepCodec::with_ram_limit_bytes(limit);
+            let mut output = Vec::new();
+            let written = codec
+                .decode(&mut Cursor::new(&stream), &mut output, &[], None)
+                .unwrap();
+            assert_eq!(written, expected.len() as u64);
+            assert_eq!(output, expected);
+        }
     }
 }

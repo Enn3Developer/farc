@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 crc32fast.workspace = true
+libz-sys.workspace = true
 lzma-rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zstd.workspace = true

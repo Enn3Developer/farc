@@ -18,12 +18,14 @@ clap = { version = "4.5", features = ["derive", "env"] }
 crc32fast = "1.4"
 ctrlc = { version = "3.4", features = ["termination"] }
 libloading = "0.8"
+libz-sys = { version = "1.1", default-features = false, features = ["static"] }
 lzma-rs = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zstd = "0.13"
 
 [profile.release]
 lto = "thin"
