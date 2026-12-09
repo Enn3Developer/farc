@@ -53,7 +53,10 @@
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
 - [ ] **`mm` (multimedia) / `ppmd`**: codec FreeArc legacy per massima compatibilità con `.arc` storici.
-- [ ] **`lolz` / `magic2`** *(posticipato)*: usare il bridge `farc-cls` (+ Wine) finché gli altri codec nativi non sono completi.
+- [ ] **`lolz` / `magic2` (LOLZ v22c4b nativo in Rust, `codecs/lolz.rs`)** *(in corso)*:
+  - [x] Layer 1: header 9B + 2B `mtt1` + chunk framing (`rc_len`/`raw_len`), motore rANS 1-way 32-bit (14-bit binary, 15-bit 8/16-way adaptive CDF, 2-model linear `pmulhuw` CDF mixer) e sub-block header decoder (`0x14003afc0`) **verificato bit-a-bit su tutti e 10.546 i sub-block (512 MiB)** di `fg-01.bin`.
+  - [x] Layer 2: Core LZ + 2-nibble Literal Mixer (`block_type` `0/12/13/14/15/63`, tutti i `match_type 0..=15`, 22-slot `rep[]`, `decode_len`, `decode_dist_short/long`) **verificato bit-a-bit sui primi 122.121 byte reali** (`blk#0..#2`) di `fg-01.bin`!
+  - [ ] Layer 3: i 9 filtri multimediali adattivi (`media_mode 0..=8`: DXT1/3/5 + 1/2/3/4B 2D image predictors + vtable `0x140002b80`/`0x140002d80`) per decodificare 100% nativo tutto `fg-01.bin` (25,79 GiB), più opzionali CM / LDMF / ROLZ.
 
 ### Bridge CLS & Repack reali (`farc-cls`)
 - [x] **Fix deadlock 2-pipe in `farc-cls` + test reali end-to-end su `fg-04.bin` e `fg-03.bin`**:

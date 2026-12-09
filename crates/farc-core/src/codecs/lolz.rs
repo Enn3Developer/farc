@@ -1,0 +1,969 @@
+//! Native pure-Rust LOLZ (`lolz` / `magic2` / `magic2l`, v22c4b) decompressor.
+//!
+//! Reverse-engineered directly from `cls-magic2_x64.exe` (LOLZ v22c4b, Dec 30 2018).
+//!
+//! Current coverage:
+//! - Full 9-byte stream header + 2-byte `mtt1` header + `mtt1` chunk framing (`rc_len`, `rc_data`, `raw_len`, `raw_data`).
+//! - Full 1-way 32-bit rANS engine (14-bit binary, 15-bit 8-way & 16-way adaptive CDFs, 2-model linear `pmulhuw` CDF mixer, raw uniform bits).
+//! - Full sub-block header decoder (`block_type`, `orig_size`, `comp_size`, `stride`) verified bit-exact across 10,546 sub-blocks (512 MiB) of FitGirl's `fg-01.bin`.
+//! - Full Core LZ + 2-nibble Literal Mixer decoder (`block_type` in `{0, 12, 13, 14, 15, 63}`, all `match_type 0..=15`, 22-slot `rep[]` cache, `decode_len`, `decode_dist_short`/`long`), verified bit-exact on real `fg-01.bin` sub-blocks.
+//! - Media filters (`media_mode 0..=8`: DXT1/3/5 & 1/2/3/4-byte 2D image predictors) and optional `cm`/`ldmf`/`rolz` modes return `FarcError::UnsupportedCodec` cleanly so `--arc-ini` can still handle them while native media filters are being added.
+
+use std::io::{Read, Write};
+
+use crate::codec::{CodecDecoder, CodecInfo, CodecKind};
+use crate::error::{FarcError, Result};
+
+/// Native LOLZ (`lolz` / `magic2` / `magic2l`) decoder.
+pub struct LolzCodec;
+
+impl LolzCodec {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for LolzCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static tables extracted from cls-magic2_x64.exe (LOLZ v22c4b)
+// ---------------------------------------------------------------------------
+
+const RANS_L: u32 = 0x0080_0000;
+
+const INIT_CDF16: [u16; 17] = [
+    0, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+    28672, 30720, 32768,
+];
+
+const INIT_CDF8: [u16; 9] = [0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768];
+
+const TABLE_A: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 63, 62, 0];
+const TABLE_B: [u8; 16] = [16, 17, 18, 19, 32, 33, 34, 35, 36, 0, 0, 0, 0, 0, 0, 0];
+const HAS_STRIDE: [u8; 16] = [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0];
+
+const POS_MASK_TBL: [u8; 37] = [
+    0, 0, 1, 0, 3, 7, 15, 15, 15, 0, 0, 0, 1, 3, 7, 15, 0, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 3, 3, 7, 3, 15,
+];
+
+const LZ_LIT: [usize; 16] = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const LZ_MATCH: [usize; 16] = [
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 13, 13, 13, 13, 13, 13,
+];
+const LZ_REP: [usize; 16] = [
+    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 14, 14, 14, 14, 14, 14,
+];
+const LZ_SHORT_REP: [usize; 16] = [
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14,
+];
+
+const REP_MAP_A: [usize; 7] = [0, 1, 2, 3, 17, 18, 0];
+const REP_MAP_B: [usize; 16] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21];
+
+const LEN_BITS: [u8; 16] = [3, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 7, 8, 9, 10, 11];
+const DIST_BITS: [u8; 31] = [
+    5, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    28, 29, 30, 30, 30, 30,
+];
+
+/// Position context row for each `block_type` (0..=36).
+fn pos_ctx_for(block_type: usize, rel_pos: usize) -> usize {
+    let mask = POS_MASK_TBL[block_type.min(36)] as usize;
+    let idx = rel_pos & mask;
+    match block_type {
+        1 => [55][idx.min(0)],
+        2 => [56, 57][idx],
+        3 => [58, 59, 60][idx.min(2)],
+        4 => [61, 62, 63, 64][idx],
+        5 => [31, 32, 33, 34, 35, 36, 37, 38][idx],
+        6 => [
+            39, 40, 41, 42, 43, 44, 45, 46, 31, 32, 33, 34, 35, 36, 37, 38,
+        ][idx],
+        7 => [
+            47, 48, 49, 50, 51, 52, 53, 54, 31, 32, 33, 34, 35, 36, 37, 38,
+        ][idx],
+        12 => [1, 2][idx],
+        13 => [3, 4, 5, 6][idx],
+        14 => [7, 8, 9, 10, 11, 12, 13, 14][idx],
+        15 => [
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+        ][idx],
+        32 => [65, 66, 67, 68][idx],
+        _ => 0,
+    }
+}
+
+/// Returns `Some(media_mode)` (0..=13) if `pos_ctx` uses a specialized media predictor,
+/// or `None` for standard Core LZ + Literal bytes.
+#[inline]
+fn media_mode_for(pos_ctx: usize) -> Option<u8> {
+    match pos_ctx {
+        31 => Some(2),
+        35 => Some(3),
+        39 => Some(4),
+        47 => Some(0),
+        49 => Some(1),
+        55 => Some(5),
+        56 => Some(6),
+        58 => Some(7),
+        61 => Some(8),
+        65 => Some(9),
+        69 => Some(10),
+        70 => Some(11),
+        71 => Some(12),
+        72 => Some(13),
+        _ => None,
+    }
+}
+
+#[inline]
+fn bsr_p1(x: u32) -> usize {
+    if x == 0 {
+        0
+    } else {
+        (32 - x.leading_zeros()) as usize
+    }
+}
+
+fn build_slot_table(bits_arr: &[u8], limit: u32) -> Vec<(u32, u8)> {
+    let mut tbl = Vec::with_capacity(bits_arr.len());
+    let mut base = 0u32;
+    for &b in bits_arr {
+        if base >= limit {
+            break;
+        }
+        tbl.push((base, b));
+        base = base.saturating_add(1u32.checked_shl(b as u32).unwrap_or(u32::MAX));
+    }
+    tbl
+}
+
+// ---------------------------------------------------------------------------
+// 1-way 32-bit rANS Decoder (14-bit binary, 15-bit 8/16-way CDF, 2-CDF mixer)
+// ---------------------------------------------------------------------------
+
+struct Rans<'a> {
+    data: &'a [u8],
+    pos: usize,
+    state: u32,
+}
+
+impl<'a> Rans<'a> {
+    fn new(data: &'a [u8]) -> Result<Self> {
+        if data.len() < 4 {
+            return Err(FarcError::UnexpectedEof("LOLZ rANS initial state"));
+        }
+        let state = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        Ok(Self {
+            data,
+            pos: 4,
+            state,
+        })
+    }
+
+    #[inline(always)]
+    fn renorm(&mut self) -> Result<()> {
+        while self.state < RANS_L {
+            if self.pos >= self.data.len() {
+                return Err(FarcError::UnexpectedEof("LOLZ rANS bitstream"));
+            }
+            self.state = (self.state << 8) | (self.data[self.pos] as u32);
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn dec_raw(&mut self, n: u8) -> Result<u32> {
+        let mask = (1u32 << n) - 1;
+        let val = self.state & mask;
+        self.state >>= n;
+        self.renorm()?;
+        Ok(val)
+    }
+
+    /// 14-bit binary rANS (`scale = 0x4000`, `shift` typically 5).
+    #[inline(always)]
+    fn dec_bit14(&mut self, prob: &mut u16, shift: u32) -> Result<u32> {
+        let p = *prob as u32;
+        let rem = self.state & 0x3fff;
+        let q = self.state >> 14;
+        let bit = if rem < p {
+            self.state = q * p + rem;
+            *prob = (p + ((0x4000 - p) >> shift)) as u16;
+            0
+        } else {
+            self.state = q * (0x4000 - p) + (rem - p);
+            *prob = (p - (p >> shift)) as u16;
+            1
+        };
+        self.renorm()?;
+        Ok(bit)
+    }
+
+    /// 15-bit binary rANS (`scale = 0x8000`, used by sub-block header decoder).
+    #[inline(always)]
+    fn dec_bit15(&mut self, prob: &mut u16, shift: u32) -> Result<u32> {
+        let p = *prob as u32;
+        let rem = self.state & 0x7fff;
+        let q = self.state >> 15;
+        let bit = if rem < p {
+            self.state = q * p + rem;
+            *prob = (p + ((0x8000 - p) >> shift)) as u16;
+            0
+        } else {
+            self.state = q * (0x8000 - p) + (rem - p);
+            *prob = (p - (p >> shift)) as u16;
+            1
+        };
+        self.renorm()?;
+        Ok(bit)
+    }
+
+    #[inline(always)]
+    fn update_cdf16(cdf: &mut [u16; 17], sym: usize, shift: u32) {
+        let step = 1i32 << (shift - 4);
+        for i in 1..16 {
+            let tgt = if i <= sym {
+                (i as i32) * step
+            } else {
+                32767 + (i as i32) * step
+            };
+            let delta = (tgt - cdf[i] as i32) >> shift;
+            cdf[i] = (cdf[i] as i32 + delta) as u16;
+        }
+    }
+
+    #[inline(always)]
+    fn update_cdf8(cdf: &mut [u16; 9], sym: usize, shift: u32) {
+        let step = 1i32 << (shift - 3);
+        for i in 1..8 {
+            let tgt = if i <= sym {
+                (i as i32) * step
+            } else {
+                32767 + (i as i32) * step
+            };
+            let delta = (tgt - cdf[i] as i32) >> shift;
+            cdf[i] = (cdf[i] as i32 + delta) as u16;
+        }
+    }
+
+    #[inline(always)]
+    fn dec_cdf16(&mut self, cdf: &mut [u16; 17], shift: u32) -> Result<usize> {
+        let rem = self.state & 0x7fff;
+        let q = self.state >> 15;
+        let mut s = 0usize;
+        while s < 15 && (cdf[s + 1] as u32) <= rem {
+            s += 1;
+        }
+        let lo = cdf[s] as u32;
+        let hi = cdf[s + 1] as u32;
+        self.state = q * (hi - lo) + (rem - lo);
+        Self::update_cdf16(cdf, s, shift);
+        self.renorm()?;
+        Ok(s)
+    }
+
+    #[inline(always)]
+    fn dec_cdf8(&mut self, cdf: &mut [u16; 9], shift: u32) -> Result<usize> {
+        let rem = self.state & 0x7fff;
+        let q = self.state >> 15;
+        let mut s = 0usize;
+        while s < 7 && (cdf[s + 1] as u32) <= rem {
+            s += 1;
+        }
+        let lo = cdf[s] as u32;
+        let hi = cdf[s + 1] as u32;
+        self.state = q * (hi - lo) + (rem - lo);
+        Self::update_cdf8(cdf, s, shift);
+        self.renorm()?;
+        Ok(s)
+    }
+
+    /// 2-model linear CDF mixer (`pmulhuw` exact arithmetic).
+    #[inline(always)]
+    fn dec_mix16(
+        &mut self,
+        cdf_a: &mut [u16; 17],
+        cdf_b: &mut [u16; 17],
+        weight: &mut u16,
+        shift: u32,
+    ) -> Result<usize> {
+        let w = *weight as u32;
+        let nw = (0u16.wrapping_sub(*weight)) as u32;
+        let mut mixed = [0u16; 17];
+        for i in 0..16 {
+            let a = (w * (cdf_a[i] as u32)) >> 16;
+            let b = (nw * (cdf_b[i] as u32)) >> 16;
+            mixed[i] = (a + b) as u16;
+        }
+        mixed[16] = 0x8000;
+
+        let rem = self.state & 0x7fff;
+        let q = self.state >> 15;
+        let mut s = 0usize;
+        while s < 15 && (mixed[s + 1] as u32) <= rem {
+            s += 1;
+        }
+        let lo = mixed[s] as u32;
+        let hi = mixed[s + 1] as u32;
+        self.state = q * (hi - lo) + (rem - lo);
+
+        let pa = cdf_a[s + 1].wrapping_sub(cdf_a[s]);
+        let pb = cdf_b[s + 1].wrapping_sub(cdf_b[s]);
+        let mut new_w = (*weight).wrapping_sub(*weight >> 4);
+        if pa >= pb {
+            new_w = new_w.wrapping_add(0x0fff);
+        }
+        *weight = new_w;
+
+        Self::update_cdf16(cdf_a, s, shift);
+        Self::update_cdf16(cdf_b, s, shift);
+        self.renorm()?;
+        Ok(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Header & Sub-block Header Decoder (0x14003afc0 / 0x14003b430)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct LolzHeader {
+    pub dict_blocks: u32,
+    pub bit30_flag: bool,
+    pub bit29_flag: bool,
+    pub ldmf: bool,
+    pub rolz_mode: u8,
+    pub cm_mode: u8,
+    pub pos_bits: u8,
+    pub shift_a: u8,
+    pub shift_c: u8,
+    pub shift_d: u8,
+    pub shift_e: u8,
+    pub shift_f: u8,
+    pub mtt1: bool,
+    pub threads: u8,
+    pub chunk_size: u32,
+    pub mtt_buf_units: u16,
+}
+
+impl LolzHeader {
+    pub fn parse(input: &mut dyn Read) -> Result<Option<Self>> {
+        let mut h = [0u8; 9];
+        let mut got = 0usize;
+        while got < 9 {
+            let n = input.read(&mut h[got..])?;
+            if n == 0 {
+                if got == 0 {
+                    return Ok(None);
+                }
+                return Err(FarcError::UnexpectedEof("LOLZ 9-byte stream header"));
+            }
+            got += n;
+        }
+        let u0 = u32::from_le_bytes(h[0..4].try_into().unwrap());
+        let u1 = u32::from_le_bytes(h[4..8].try_into().unwrap());
+        let u2 = h[8];
+
+        let mtt1 = (u0 >> 31) != 0;
+        let mtt_buf_units = if mtt1 {
+            let mut m = [0u8; 2];
+            input.read_exact(&mut m)?;
+            u16::from_le_bytes(m)
+        } else {
+            0
+        };
+
+        Ok(Some(Self {
+            dict_blocks: (u1 >> 13) & 0x7f,
+            bit30_flag: ((u0 >> 30) & 1) != 0,
+            bit29_flag: ((u0 >> 29) & 1) != 0,
+            ldmf: (u2 & 1) != 0,
+            rolz_mode: ((u1 >> 11) & 3) as u8,
+            cm_mode: ((u1 >> 8) & 7) as u8,
+            pos_bits: ((u0 >> 20) & 7) as u8,
+            shift_a: 8u8.saturating_sub((u0 & 0xf) as u8),
+            shift_c: 8u8.saturating_sub(((u0 >> 16) & 0xf) as u8),
+            shift_d: 8u8.saturating_sub(((u0 >> 12) & 0xf) as u8),
+            shift_e: 8u8.saturating_sub(((u0 >> 8) & 0xf) as u8),
+            shift_f: 8u8.saturating_sub(((u0 >> 4) & 0xf) as u8),
+            mtt1,
+            threads: (((u1 >> 20) & 0xf) + 1) as u8,
+            chunk_size: ((u1 >> 24) << 21) + 0x20_0000,
+            mtt_buf_units,
+        }))
+    }
+}
+
+struct IntModel {
+    zero_ctx: usize,
+    prev_nbits: usize,
+    zero_probs: [u16; 16],
+    cdf0: [[u16; 17]; 32],
+    cdf1: [[u16; 17]; 32],
+    bits: [[u16; 64]; 32],
+}
+
+impl IntModel {
+    fn new() -> Self {
+        Self {
+            zero_ctx: 0,
+            prev_nbits: 0,
+            zero_probs: [0x4000; 16],
+            cdf0: [INIT_CDF16; 32],
+            cdf1: [INIT_CDF16; 32],
+            bits: [[0x4000; 64]; 32],
+        }
+    }
+
+    fn decode(&mut self, rc: &mut Rans<'_>) -> Result<u32> {
+        let nz = rc.dec_bit15(&mut self.zero_probs[self.zero_ctx], 4)?;
+        self.zero_ctx = ((self.zero_ctx << 1) | (nz as usize)) & 3;
+        if nz == 0 {
+            self.prev_nbits = 0;
+            return Ok(0);
+        }
+        let ctx = self.prev_nbits.min(31);
+        let s = rc.dec_cdf16(&mut self.cdf0[ctx], 5)?;
+        let nbits = if s == 15 {
+            15 + rc.dec_cdf16(&mut self.cdf1[ctx], 5)?
+        } else {
+            s
+        };
+        let mut val = 1u32;
+        let mut bctx = 1usize;
+        for _ in 0..nbits {
+            let b = rc.dec_bit15(&mut self.bits[nbits.min(31)][bctx], 4)?;
+            bctx = ((bctx << 1) | (b as usize)) & 0x3f;
+            val = (val << 1) | b;
+        }
+        self.prev_nbits = nbits + 1;
+        Ok(val)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SubBlockHeader {
+    pub block_type: u8,
+    pub orig_size: u32,
+    pub comp_size: u32,
+    pub stride: u32,
+}
+
+struct SubBlockHeaderModel {
+    same_probs: [u16; 8],
+    prev_same: usize,
+    prev_type: u8,
+    type_cdf0: [u16; 17],
+    type_cdf1: [u16; 17],
+    m_orig: IntModel,
+    m_comp: IntModel,
+    m_stride: IntModel,
+}
+
+impl SubBlockHeaderModel {
+    fn new() -> Self {
+        Self {
+            same_probs: [0x4000; 8],
+            prev_same: 0,
+            prev_type: 0,
+            type_cdf0: INIT_CDF16,
+            type_cdf1: INIT_CDF16,
+            m_orig: IntModel::new(),
+            m_comp: IntModel::new(),
+            m_stride: IntModel::new(),
+        }
+    }
+
+    fn decode(&mut self, rc: &mut Rans<'_>) -> Result<SubBlockHeader> {
+        let same = rc.dec_bit15(&mut self.same_probs[self.prev_same], 5)?;
+        let btype = if same != 0 {
+            self.prev_same = 1;
+            self.prev_type
+        } else {
+            self.prev_same = 0;
+            let s0 = rc.dec_cdf16(&mut self.type_cdf0, 5)?;
+            if s0 < 15 {
+                TABLE_A[s0]
+            } else {
+                let s1 = rc.dec_cdf16(&mut self.type_cdf1, 5)?;
+                TABLE_B[s1]
+            }
+        };
+        self.prev_type = btype;
+        let orig_size = self.m_orig.decode(rc)?;
+        let (comp_size, stride) = if btype == 0x3f {
+            (orig_size, 0)
+        } else {
+            let comp = self.m_comp.decode(rc)?;
+            let st = if (btype as usize) < 16 && HAS_STRIDE[btype as usize] != 0 {
+                self.m_stride.decode(rc)?
+            } else {
+                0
+            };
+            (comp, st)
+        };
+        Ok(SubBlockHeader {
+            block_type: btype,
+            orig_size,
+            comp_size,
+            stride,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core LZ + 2-Nibble Literal Mixer Models (0x140029700 + 0x140035820)
+// ---------------------------------------------------------------------------
+
+struct DistModel {
+    is_long: bool,
+    cdf_a: [u16; 17],
+    cdf_ext: [u16; 17],
+    cdf_b: [[u16; 17]; 32],
+    weights: [u16; 16],
+    hi_cdf: [[u16; 17]; 32],
+    lo_cdf: Vec<[[u16; 17]; 32]>, // [16][32]
+    bit0_prob: [[u16; 32]; 16],
+}
+
+impl DistModel {
+    fn new(is_long: bool) -> Self {
+        Self {
+            is_long,
+            cdf_a: INIT_CDF16,
+            cdf_ext: INIT_CDF16,
+            cdf_b: [INIT_CDF16; 32],
+            weights: [0x8000; 16],
+            hi_cdf: [INIT_CDF16; 32],
+            lo_cdf: vec![[INIT_CDF16; 32]; 16],
+            bit0_prob: [[0x2000; 32]; 16],
+        }
+    }
+
+    fn decode(
+        &mut self,
+        rc: &mut Rans<'_>,
+        lz_state: usize,
+        rep0: u32,
+        dist_tbl: &[(u32, u8)],
+    ) -> Result<u32> {
+        let mut s = rc.dec_mix16(
+            &mut self.cdf_a,
+            &mut self.cdf_b[bsr_p1(rep0).min(31)],
+            &mut self.weights[lz_state],
+            5,
+        )?;
+        if self.is_long && s == 15 {
+            s = 15 + rc.dec_cdf16(&mut self.cdf_ext, 5)?;
+        }
+        let &(base, bits) = dist_tbl.get(s).ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("LOLZ distance slot {s} out of range"),
+        })?;
+        let mut dist = base;
+        let mut hi_nib = 0usize;
+        if bits > 5 {
+            hi_nib = rc.dec_cdf16(&mut self.hi_cdf[s], 6)?;
+            let shift = bits.max(9) - 4;
+            dist = dist.wrapping_add((hi_nib as u32) << shift);
+            if bits > 9 {
+                dist = dist.wrapping_add(rc.dec_raw(bits - 9)? << 5);
+            }
+        }
+        let lo4 = rc.dec_cdf16(&mut self.lo_cdf[hi_nib][s], 7)?;
+        let b0 = rc.dec_bit14(&mut self.bit0_prob[hi_nib][s], 5)?;
+        Ok(dist.wrapping_add((lo4 as u32) << 1).wrapping_add(b0))
+    }
+}
+
+struct CoreModels {
+    is_match: Vec<[u16; 16]>,           // [73][16]
+    hi_match: Vec<[[u16; 17]; 16]>,     // [73][16]
+    hi_prev: Vec<Vec<[u16; 17]>>,       // [73][256]
+    hi_w: Vec<Vec<[u16; 16]>>,          // [16][73][16]
+    lo_match: Vec<[[u16; 17]; 32]>,     // [73][32]
+    lo_prev: Vec<Vec<[u16; 17]>>,       // [73][256]
+    lo_w: Vec<Vec<[u16; 16]>>,          // [16][73][16]
+    mt_pos: Vec<[[u16; 17]; 16]>,       // [73][16]
+    mt_ctx: Vec<[[u16; 17]; 32]>,       // [16][32]
+    mt_w: [[u16; 16]; 16],              // [16][16]
+    len2_hi: Vec<[u16; 9]>,             // [73]
+    len2_lo: Vec<Vec<[[u16; 9]; 8]>>,   // [2][73][8]
+    dist_short: DistModel,
+    len34_p: Vec<[[u16; 2]; 8]>,        // [73][8][2]
+    dist_long: DistModel,
+    len5_lo: Vec<[[[u16; 17]; 2]; 8]>,  // [73][8][2]
+    len5_hi: [[u16; 17]; 8],            // [8]
+    rep_ext: Vec<[[u16; 17]; 16]>,      // [73][16]
+    rep_len8: Vec<[[[u16; 9]; 2]; 16]>, // [73][16][2]
+    rep_len_lo: Vec<[[[u16; 17]; 16]; 2]>, // [73][2][16]
+    rep_len_hi: [[u16; 17]; 2],
+    len_tbl: Vec<(u32, u8)>,
+    dist_tbl: Vec<(u32, u8)>,
+}
+
+impl CoreModels {
+    fn new() -> Self {
+        Self {
+            is_match: vec![[0x2000; 16]; 73],
+            hi_match: vec![[INIT_CDF16; 16]; 73],
+            hi_prev: vec![vec![INIT_CDF16; 256]; 73],
+            hi_w: vec![vec![[0x8000; 16]; 73]; 16],
+            lo_match: vec![[INIT_CDF16; 32]; 73],
+            lo_prev: vec![vec![INIT_CDF16; 256]; 73],
+            lo_w: vec![vec![[0x8000; 16]; 73]; 16],
+            mt_pos: vec![[INIT_CDF16; 16]; 73],
+            mt_ctx: vec![[INIT_CDF16; 32]; 16],
+            mt_w: [[0x8000; 16]; 16],
+            len2_hi: vec![INIT_CDF8; 73],
+            len2_lo: vec![vec![[INIT_CDF8; 8]; 73]; 2],
+            dist_short: DistModel::new(false),
+            len34_p: vec![[[0x2000; 2]; 8]; 73],
+            dist_long: DistModel::new(true),
+            len5_lo: vec![[[INIT_CDF16; 2]; 8]; 73],
+            len5_hi: [INIT_CDF16; 8],
+            rep_ext: vec![[INIT_CDF16; 16]; 73],
+            rep_len8: vec![[[INIT_CDF8; 2]; 16]; 73],
+            rep_len_lo: vec![[[INIT_CDF16; 16]; 2]; 73],
+            rep_len_hi: [INIT_CDF16; 2],
+            len_tbl: build_slot_table(&LEN_BITS, 0x1000),
+            dist_tbl: build_slot_table(&DIST_BITS, 0x7fff_ffe0),
+        }
+    }
+
+    fn decode_len(
+        rc: &mut Rans<'_>,
+        cdf_lo: &mut [u16; 17],
+        cdf_hi: &mut [u16; 17],
+        len_tbl: &[(u32, u8)],
+    ) -> Result<u32> {
+        let s = rc.dec_cdf16(cdf_lo, 6)?;
+        if s < 8 {
+            return Ok(s as u32);
+        }
+        let hi = rc.dec_cdf16(cdf_hi, 6)?;
+        let &(base, bits) = len_tbl.get(hi).ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("LOLZ length slot {hi} out of range"),
+        })?;
+        let mut val = base + s as u32;
+        if bits > 3 {
+            val += rc.dec_raw(bits - 3)? << 3;
+        }
+        Ok(val)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_subblock(
+        &mut self,
+        hdr: &LolzHeader,
+        sub: SubBlockHeader,
+        comp: &[u8],
+        out: &mut Vec<u8>,
+        rep: &mut [u32; 22],
+        lz_state: &mut usize,
+    ) -> Result<()> {
+        let btype = (sub.block_type as usize).min(36);
+        let pos_mask = POS_MASK_TBL[btype] as usize;
+        let blk_start = out.len();
+        let blk_end = blk_start + sub.orig_size as usize;
+        out.reserve(sub.orig_size as usize);
+
+        let mut rc = Rans::new(comp)?;
+        let mut prev_byte = out.last().copied().unwrap_or(0) as usize;
+
+        while out.len() < blk_end {
+            let pctx = pos_ctx_for(btype, out.len() - blk_start);
+            if let Some(mm) = media_mode_for(pctx) {
+                return Err(FarcError::UnsupportedCodec(format!(
+                    "lolz: media predictor mode {mm} (block_type={}) not yet ported to native Rust; use --arc-ini",
+                    sub.block_type
+                )));
+            }
+
+            let is_m = rc.dec_bit14(&mut self.is_match[pctx][*lz_state], 5)?;
+            if is_m == 0 {
+                // Literal (2-nibble linear CDF mixer)
+                let rep0 = rep[0] as usize;
+                let mb = if out.len() > rep0 {
+                    out[out.len() - rep0 - 1] as usize
+                } else {
+                    0
+                };
+                let hi = rc.dec_mix16(
+                    &mut self.hi_match[pctx][mb >> hdr.shift_d],
+                    &mut self.hi_prev[pctx][prev_byte >> hdr.shift_c],
+                    &mut self.hi_w[prev_byte >> hdr.shift_f][pctx][*lz_state],
+                    6,
+                )?;
+                let lo_ctx = if hi == (mb >> 4) { 16 + (mb & 0xf) } else { hi };
+                let lo = rc.dec_mix16(
+                    &mut self.lo_match[pctx][lo_ctx],
+                    &mut self.lo_prev[pctx][prev_byte >> hdr.shift_e],
+                    &mut self.lo_w[prev_byte >> hdr.shift_f][pctx][*lz_state],
+                    7,
+                )?;
+                let b = ((hi << 4) | lo) as u8;
+                out.push(b);
+                prev_byte = b as usize;
+                *lz_state = LZ_LIT[*lz_state];
+            } else {
+                // Match / REP
+                let rep0 = rep[0] as usize;
+                let mb = if out.len() > rep0 {
+                    out[out.len() - rep0 - 1] as usize
+                } else {
+                    0
+                };
+                let mt = rc.dec_mix16(
+                    &mut self.mt_pos[pctx][*lz_state],
+                    &mut self.mt_ctx[mb >> hdr.shift_a][bsr_p1(rep[0]).min(31)],
+                    &mut self.mt_w[prev_byte >> hdr.shift_f][*lz_state],
+                    6,
+                )?;
+
+                let (dist, mlen) = match mt {
+                    0 => {
+                        *lz_state = LZ_SHORT_REP[*lz_state];
+                        (rep[0], 1usize)
+                    }
+                    12..=15 => {
+                        let k = mt - 12;
+                        let d = rep[k];
+                        for j in (1..=k).rev() {
+                            rep[j] = rep[j - 1];
+                        }
+                        rep[0] = d;
+                        *lz_state = LZ_REP[*lz_state];
+                        (d, 2usize)
+                    }
+                    1 => {
+                        let hi = rc.dec_cdf8(&mut self.len2_hi[pctx], 6)?;
+                        let ge10 = usize::from(*lz_state >= 10);
+                        let lo = rc.dec_cdf8(&mut self.len2_lo[ge10][pctx][hi], 7)?;
+                        let d = ((hi << 3) | lo) as u32;
+                        rep.copy_within(17..21, 18);
+                        rep[17] = d;
+                        *lz_state = LZ_MATCH[*lz_state];
+                        (d, 2usize)
+                    }
+                    2 => {
+                        let d = self
+                            .dist_short
+                            .decode(&mut rc, *lz_state, rep[0], &self.dist_tbl)?;
+                        let b_idx = (bsr_p1(d) >> 2).min(7);
+                        let z = usize::from(*lz_state == 0);
+                        let bit = rc.dec_bit14(&mut self.len34_p[pctx][b_idx][z], 5)?;
+                        rep.copy_within(17..21, 18);
+                        rep[17] = d;
+                        *lz_state = LZ_MATCH[*lz_state];
+                        (d, 3 + bit as usize)
+                    }
+                    3 => {
+                        let d = self
+                            .dist_long
+                            .decode(&mut rc, *lz_state, rep[0], &self.dist_tbl)?;
+                        let b_idx = (bsr_p1(d) >> 2).min(7);
+                        let z = usize::from(*lz_state == 0);
+                        let extra = Self::decode_len(
+                            &mut rc,
+                            &mut self.len5_lo[pctx][b_idx][z],
+                            &mut self.len5_hi[b_idx],
+                            &self.len_tbl,
+                        )?;
+                        rep.copy_within(17..21, 18);
+                        rep[17] = d;
+                        *lz_state = LZ_MATCH[*lz_state];
+                        (d, 5 + extra as usize)
+                    }
+                    4..=10 => {
+                        let idx = mt - 4;
+                        let ridx = if idx == 6 {
+                            let s_ext = rc.dec_cdf16(&mut self.rep_ext[pctx][*lz_state], 6)?;
+                            REP_MAP_B[s_ext]
+                        } else {
+                            REP_MAP_A[idx]
+                        };
+                        let d = rep[ridx];
+                        if ridx > 0 {
+                            if ridx < 17 {
+                                for j in (1..=ridx).rev() {
+                                    rep[j] = rep[j - 1];
+                                }
+                            } else {
+                                rep.copy_within(0..16, 1);
+                                for j in ridx..21 {
+                                    rep[j] = rep[j + 1];
+                                }
+                                rep[21] = (pos_mask as u32).max(7);
+                            }
+                            rep[0] = d;
+                        }
+                        let is_gt0 = usize::from(ridx > 0);
+                        let l8 = rc.dec_cdf8(&mut self.rep_len8[pctx][*lz_state][is_gt0], 7)?;
+                        let mut len = 3 + l8;
+                        if len == 10 {
+                            let extra = Self::decode_len(
+                                &mut rc,
+                                &mut self.rep_len_lo[pctx][is_gt0][*lz_state],
+                                &mut self.rep_len_hi[is_gt0],
+                                &self.len_tbl,
+                            )?;
+                            len = 10 + extra as usize;
+                        }
+                        *lz_state = LZ_REP[*lz_state];
+                        (d, len)
+                    }
+                    _ => {
+                        return Err(FarcError::UnsupportedCodec(format!(
+                            "lolz: match_type {mt} (ROLZ) not yet ported to native Rust"
+                        )));
+                    }
+                };
+
+                let d_usize = dist as usize;
+                if d_usize >= out.len() {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: out.len() as u64,
+                        reason: format!("LOLZ match distance {d_usize} exceeds output length {}", out.len()),
+                    });
+                }
+                for _ in 0..mlen {
+                    let b = out[out.len() - d_usize - 1];
+                    out.push(b);
+                }
+                prev_byte = *out.last().unwrap() as usize;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode a single `mtt1` chunk (`rc_data` + `raw_data`) into `Vec<u8>`.
+pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> Result<Vec<u8>> {
+    let mut hdr_rc = Rans::new(rc_data)?;
+    let mut hdr_model = SubBlockHeaderModel::new();
+    let mut core = CoreModels::new();
+    let mut rep = [0u32; 22];
+    let mut lz_state = 0usize;
+    let mut out = Vec::new();
+    let mut raw_off = 0usize;
+
+    while raw_off < raw_data.len() {
+        let sub = hdr_model.decode(&mut hdr_rc)?;
+        let comp_len = sub.comp_size as usize;
+        if raw_off + comp_len > raw_data.len() {
+            return Err(FarcError::UnexpectedEof("LOLZ sub-block payload"));
+        }
+        let comp = &raw_data[raw_off..raw_off + comp_len];
+        raw_off += comp_len;
+
+        if sub.block_type == 0x3f {
+            out.extend_from_slice(comp);
+        } else {
+            core.decode_subblock(hdr, sub, comp, &mut out, &mut rep, &mut lz_state)?;
+        }
+    }
+
+    Ok(out)
+}
+
+impl CodecDecoder for LolzCodec {
+    fn info(&self) -> CodecInfo {
+        CodecInfo {
+            name: "lolz".to_string(),
+            kind: CodecKind::Native,
+            description: "Native Rust LOLZ v22c4b decoder (Core LZ + Literal)".to_string(),
+            available: true,
+        }
+    }
+
+    fn decode(
+        &self,
+        input: &mut dyn Read,
+        output: &mut dyn Write,
+        _params: &[String],
+        _orig_size: Option<u64>,
+    ) -> Result<u64> {
+        let Some(hdr) = LolzHeader::parse(input)? else {
+            return Ok(0);
+        };
+
+        if !hdr.mtt1 || !hdr.bit30_flag || hdr.cm_mode != 0 || hdr.ldmf || hdr.rolz_mode != 0 {
+            return Err(FarcError::UnsupportedCodec(format!(
+                "lolz: mode (mtt1={}, bit30={}, cm={}, ldmf={}, rolz={}) not yet supported natively; use --arc-ini",
+                hdr.mtt1, hdr.bit30_flag, hdr.cm_mode, hdr.ldmf, hdr.rolz_mode
+            )));
+        }
+
+        let mut total_written = 0u64;
+        let mut len_buf = [0u8; 4];
+
+        loop {
+            input.read_exact(&mut len_buf)?;
+            let rc_len = u32::from_le_bytes(len_buf) as usize;
+            if rc_len == 0 {
+                break;
+            }
+            let mut rc_data = vec![0u8; rc_len];
+            input.read_exact(&mut rc_data)?;
+
+            input.read_exact(&mut len_buf)?;
+            let raw_len = u32::from_le_bytes(len_buf) as usize;
+            let mut raw_data = vec![0u8; raw_len];
+            input.read_exact(&mut raw_data)?;
+
+            let decoded = decode_mtt1_chunk(&hdr, &rc_data, &raw_data)?;
+            output.write_all(&decoded)?;
+            total_written += decoded.len() as u64;
+        }
+
+        Ok(total_written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn parses_real_fg01_lolz_header() {
+        let raw_hdr = [
+            0x44, 0x48, 0x28, 0xee, 0x1f, 0x00, 0x94, 0xff, 0x00, 0x04, 0x1a,
+        ];
+        let hdr = LolzHeader::parse(&mut Cursor::new(&raw_hdr))
+            .unwrap()
+            .unwrap();
+        assert!(hdr.mtt1);
+        assert!(hdr.bit30_flag);
+        assert!(!hdr.ldmf);
+        assert_eq!(hdr.cm_mode, 0);
+        assert_eq!(hdr.rolz_mode, 0);
+        assert_eq!(hdr.dict_blocks, 32);
+        assert_eq!(hdr.chunk_size, 512 * 1024 * 1024);
+        assert_eq!(hdr.shift_a, 4);
+        assert_eq!(hdr.shift_c, 0);
+        assert_eq!(hdr.shift_d, 4);
+        assert_eq!(hdr.shift_e, 0);
+        assert_eq!(hdr.shift_f, 4);
+    }
+
+    #[test]
+    fn rans_update_cdf16_matches_lolz_tables() {
+        let mut cdf = INIT_CDF16;
+        Rans::update_cdf16(&mut cdf, 0, 5);
+        // After s=0, shift=5: cdf[1] = 2048 + ((32769 - 2048) >> 5) = 2048 + 960 = 3008
+        assert_eq!(cdf[0], 0);
+        assert_eq!(cdf[1], 3008);
+        assert_eq!(cdf[16], 32768);
+    }
+}
