@@ -1,0 +1,241 @@
+# AGENTS.md — Using `farc` from Agents, Scripts & Rust Code
+
+This document is the technical reference for AI agents, launchers, CI scripts, and Rust developers integrating **`farc`**. For a human-oriented overview, see [README.md](README.md).
+
+---
+
+## 1. CLI Quick Reference
+
+Binary: `farc` (`crates/farc-cli`).
+
+| Subcommand | Purpose | Example |
+|---|---|---|
+| `inspect <ARCHIVE>` | Dump footer, control blocks, solid data blocks, method chains, and detected CRC-32 polynomial | `farc --json inspect fg-01.bin` |
+| `list <ARCHIVE>` | List all files and directories (`-n <N>` to limit output, `0` = all) | `farc --json list -n 50 fg-01.bin` |
+| `parse-chain <CHAIN>` | Parse and validate a FreeArc method chain string | `farc --json parse-chain "xt3azp+xt+srep:m3yf+magic2"` |
+| `codecs` | List built-in native codecs and any discovered external CLS plugins | `farc --json codecs` |
+| `extract -o <DIR> <ARCHIVE>` | Extract archive with streaming multi-threaded pipeline | `farc --json-events extract -o ./out fg-01.bin` |
+
+### Global Options
+
+- `--json` — Emit a single machine-readable JSON document to `stdout` (logs go to `stderr`).
+- `--json-events` — Emit newline-delimited JSON (**NDJSON**) progress events to `stdout`.
+- `--plugin-dir <DIR>` (`FARC_PLUGIN_DIR`) — Directory with `cls-*.dll` / `cls-*.so` / `cls-*_x64.exe` external plugins.
+- `--arc-ini <PATH>` (`FARC_ARC_INI`) — Path to a FreeArc `arc.ini` defining `[External compressor:*]` workers.
+- `--wine-bin <BIN>` (`FARC_WINE_BIN`, default `wine`) — Wine/Proton binary for `.exe` workers on Unix.
+- `--prefer-external` — Prefer external `arc.ini` workers over native Rust codecs.
+- `--ignore-crc` — Skip CRC-32 validation on archive control blocks.
+- `--crc-poly <HEX>` — Force a reflected CRC-32 polynomial (e.g. `0x0895171b`).
+
+### `extract` Options
+
+- `-o, --output <DIR>` — Destination directory (required).
+- `-t, --threads <N>` — Max worker threads (defaults to logical CPU count).
+- `--ram-limit-mb <MIB>` — Soft RAM budget in MiB for SREP deduplication history (spills transparently to a temp file on disk when exceeded).
+- `--verify-crc` — Verify per-file CRC-32 checksums during extraction.
+- `--filter <GLOB>` — Include only matching paths (repeatable, e.g. `--filter "*.dll"`).
+- `--exclude <GLOB>` — Exclude matching paths (repeatable, e.g. `--exclude "*.bik"`).
+- `--skip-existing` — Skip writing files that already exist on disk with the expected size.
+- `--dry-run` — Validate container and plan extraction without writing files.
+
+---
+
+## 2. Headless / Automation Contract
+
+### Exit Codes
+
+Always branch on the process exit code rather than scraping human text:
+
+| Exit Code | Meaning |
+|---:|---|
+| `0` | Success |
+| `1` | Generic I/O or runtime error |
+| `3` | CRC-32 mismatch, invalid signature, unexpected EOF, or corrupted block |
+| `4` | Unsupported or missing codec / missing external worker executable |
+| `130` | Cancelled by `SIGINT` / `SIGTERM` |
+
+### NDJSON Progress Events (`--json-events`)
+
+When `--json-events` is passed, every line on `stdout` is a self-contained JSON object tagged by `"event"` (`snake_case`). Diagnostic logs (`RUST_LOG`) are always written to `stderr`.
+
+```json
+{"event":"archive_opened","path":"fg-01.bin","archive_size":13734521849,"block_count":2}
+{"event":"stage_started","stage":"block_1_stage_0","codec":"magic2"}
+{"event":"progress","bytes_read":536870912,"bytes_written":268435456,"total_bytes":27694822243,"throughput_mb_s":74.5}
+{"event":"file_extracted","path":"data/file001.bin","size":1048576,"crc_verified":true}
+{"event":"warning","message":"..."}
+{"event":"completed","elapsed_ms":359881,"total_written":27694822243}
+{"event":"failed","error":"stage #3 'xt3azp' failed: ..."}
+```
+
+### Diagnostics & Logging
+
+Enable per-stage timing and worker diagnostics via `RUST_LOG` on `stderr`:
+
+```bash
+RUST_LOG=farc_core::pipeline=debug farc extract -o ./out fg-01.bin
+```
+
+Pipeline errors report the **root-cause upstream stage** (`stage #N 'codec' failed: ...`) rather than cascading downstream `UnexpectedEof` / `BrokenPipe` errors.
+
+### Tuning Environment Variables
+
+| Variable | Effect | Default |
+|---|---|---|
+| `FARC_LOLZ_THREADS` | Worker threads for `lolz` / `magic2` `mtt1` chunks (`1..=16`) | `min(cpus, 8)` |
+| `FARC_XTOOL_THREADS` | Worker threads for `xtool` (`XTL0` / `preflate`) stream restoration (`1..=64`) | `cpus` |
+| `FARC_XT_THREADS` | Worker threads for `xt` (XTool 0.9 `reflate`) stream restoration (`1..=64`) | `cpus` |
+| `FARC_PLUGIN_DIR` | Same as `--plugin-dir` | unset |
+| `FARC_ARC_INI` | Same as `--arc-ini` | unset |
+| `FARC_WINE_BIN` | Same as `--wine-bin` | `wine` |
+
+**Memory note for constrained hosts (8–16 GB RAM)**: pass `--ram-limit-mb 1024` (and optionally `FARC_LOLZ_THREADS=4`) when unpacking huge 25+ GB `magic2+srep+xt3azp` archives.
+
+---
+
+## 3. Using `farc-core` as a Rust Library
+
+Add `farc-core` (and optionally `farc-cls` for external `arc.ini` / CLS plugins) as path or git dependencies in `Cargo.toml`:
+
+```toml
+[dependencies]
+farc-core = { git = "https://github.com/Enn3Developer/farc" }
+# Optional: external arc.ini / cls-*.dll / cls-*.so bridge
+farc-cls = { git = "https://github.com/Enn3Developer/farc" }
+```
+
+### Inspect & Extract an Archive
+
+```rust
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use farc_core::{
+    CodecRegistry, ExtractOptions, ProgressEvent, SrepCodec, extract_archive, open_archive,
+};
+
+fn unpack(archive_path: &str, out_dir: &str) -> farc_core::Result<()> {
+    // 1. Build codec registry (all native codecs included)
+    let mut registry = CodecRegistry::with_builtins();
+
+    // Optional: cap SREP RAM at 1 GiB (spills to temp file on disk)
+    registry.register(Arc::new(SrepCodec::with_ram_limit_mb(Some(1024))));
+
+    // 2. Open and parse archive metadata (auto-detects CRC-32 polynomial)
+    let mut file = File::open(archive_path)?;
+    let meta = open_archive(&mut file, &registry)?;
+    println!("Files: {}, Solid blocks: {}", meta.total_files, meta.data_blocks.len());
+
+    // 3. Configure extraction (supports globs, CRC verification, cooperative cancellation)
+    let cancel = Arc::new(AtomicBool::new(false));
+    let opts = ExtractOptions {
+        output_dir: PathBuf::from(out_dir),
+        threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        ram_limit_mb: Some(1024),
+        verify_crc: true,
+        include_globs: vec![],        // e.g. vec!["*.dll".into()]
+        exclude_globs: vec![],        // e.g. vec!["*.bik".into()]
+        skip_existing: false,
+        cancel: Some(Arc::clone(&cancel)),
+    };
+
+    // 4. Extract with structured progress callback
+    let report = extract_archive(&mut file, &meta, &registry, &opts, |event| match event {
+        ProgressEvent::Progress { bytes_written, total_bytes, throughput_mb_s, .. } => {
+            eprintln!("written={bytes_written}/{total_bytes:?} ({throughput_mb_s:.1} MiB/s)");
+        }
+        ProgressEvent::Completed { elapsed_ms, total_written } => {
+            eprintln!("done: {total_written} bytes in {elapsed_ms} ms");
+        }
+        _ => {}
+    })?;
+
+    println!("Extracted {} files ({} skipped)", report.files_extracted, report.files_skipped);
+    Ok(())
+}
+```
+
+### Registering External `arc.ini` / CLS Plugins (`farc-cls`)
+
+```rust
+use std::path::Path;
+use farc_cls::{
+    WorkerOptions, parse_arc_ini, register_external_codecs, register_native_cls_plugins,
+};
+use farc_core::CodecRegistry;
+
+fn register_plugins(
+    registry: &mut CodecRegistry,
+    arc_ini: &Path,
+    plugin_dir: &Path,
+) -> std::io::Result<()> {
+    // 1. Load native cls-*.so / cls-*.dylib / cls-*.dll plugins (ClsMain ABI)
+    register_native_cls_plugins(registry, plugin_dir, false);
+
+    // 2. Load [External compressor:*] definitions from arc.ini
+    let content = std::fs::read_to_string(arc_ini)?;
+    if let Ok(configs) = parse_arc_ini(&content) {
+        let opts = WorkerOptions {
+            base_dir: Some(plugin_dir.to_path_buf()),
+            wine_bin: "wine".to_string(),
+            cancel: None,
+        };
+        register_external_codecs(registry, configs, &opts, false);
+    }
+    Ok(())
+}
+```
+
+### Key Public Types (`farc-core`)
+
+- `open_archive` / `open_archive_with_options` → `Result<ArchiveMetadata>`
+- `extract_archive` → `Result<ExtractReport>`
+- `CodecRegistry::with_builtins()` / `register()` / `register_alias()`
+- `CodecDecoder` trait — implement to plug in custom streaming codecs (`decode(&self, input: &mut dyn Read, output: &mut dyn Write, params: &[String], orig_size: Option<u64>) -> Result<u64>`).
+- `FarcError` — call `.root_cause()` to unwrap `FarcError::Stage` layers when mapping errors to exit codes.
+
+---
+
+## 4. Workspace Architecture & Contributor Guidelines
+
+```text
+crates/
+├── farc-core/
+│   ├── src/
+│   │   ├── format.rs        # FreeArc FOOTER_BLOCK / DIR_BLOCK / solid block parser
+│   │   ├── method.rs        # Method chain parser ("xt3azp+xt+srep:m3yf+magic2")
+│   │   ├── pipeline.rs      # Multi-threaded in-RAM streaming pipeline + async disk writer
+│   │   ├── crc.rs           # Slice-by-8 CRC-32 (IEEE + custom polynomials)
+│   │   ├── events.rs        # ProgressEvent (NDJSON)
+│   │   ├── error.rs         # FarcError + Stage root-cause unwrapping
+│   │   └── codecs/
+│   │       ├── lolz/        # LOLZ v22c4b (rANS, Core LZ, DXT1/3/5, 2D image, mtt1)
+│   │       ├── preflate/    # Pure-Rust preflate reencoder (flat SIMD head8/suf8/prev16)
+│   │       ├── reflate.rs   # Pure-Rust Shelwien hif2raw
+│   │       ├── xtool.rs     # XTool XTL0 container + zlib/preflate/zstd workers
+│   │       ├── xt09.rs      # XTool 0.9 precomp container
+│   │       ├── rz.rs        # Razor (2-way rANS, FSM, 14-bit CDFs)
+│   │       ├── srep.rs      # SREP v1/v2/v3/v4 + RAM spillover
+│   │       ├── four_by_four.rs
+│   │       ├── dispack.rs
+│   │       ├── exe.rs
+│   │       └── delta.rs
+│   └── tests/fixtures/      # Preflate bit-exact reconstruction fixtures
+├── farc-cls/                # arc.ini external worker runner + ClsMain ABI host
+└── farc-cli/                # CLI entrypoint (clap + tracing + NDJSON)
+```
+
+### Engineering Rules for Agents Working on This Repo
+
+1. **Zero `unsafe` in native codecs**: keep all decoders in `crates/farc-core/src/codecs/` safe Rust (the only `unsafe` in `farc-core` is the `libz-sys` C FFI call in `xtool.rs`).
+2. **Zero compiler warnings & 100% passing tests** before every commit:
+   ```bash
+   cargo test --workspace
+   cargo build --release --workspace
+   ```
+3. **Verify bit-exactness on real archives**: any optimization to `preflate`, `reflate`, `lolz`, `rz`, or `srep` must preserve identical CRC-32 output.
+4. **Keep `TODO.md` in sync** when completing roadmap items or updating benchmarks.

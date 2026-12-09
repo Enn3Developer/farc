@@ -1,52 +1,117 @@
 # farc
 
-A blazingly fast, headless, cross-platform **FreeArc (`.arc` / `.bin`)** unpacker and repack decompression pipeline written in Rust.
+A blazingly fast, cross-platform **FreeArc (`.arc` / `.bin`)** unpacker and repack decompression pipeline written in **pure Rust**.
 
-## Features
+`farc` unpacks modern multi-stage repacks (such as FitGirl-style `xt3azp+xt+srep:m3yf+magic2` and `srep:m3yf+4x4:b128mb:rzw` archives) **natively on Linux, macOS, and Windows** — no Wine, no `.exe` workers, no closed-source Windows DLLs.
 
-- **Full FreeArc container support**: `FOOTER_BLOCK`, `DIR_BLOCK`, solid blocks, SFX offsets and
-  method chains (`xt3azp+xt+srep:m3yf+magic2`, `srep:m3yf+4x4:b128mb:rzw`, ...).
-- **CRC-32 auto-detection**: IEEE and repack-fork polynomials (e.g. `0x0895171B`), `--crc-poly`,
-  `--ignore-crc`; every extracted file is verified.
-- **Native decoders**, all pure Rust (no Wine, no external processes, no C/C++ or DLL code
-  besides the `libz`/`zstd` libraries used to re-deflate streams):
-  - `storing`, `lzma`, `delta`, `4x4`, `exe`/`bcj`, `dispack070`
-  - `srep` (Future-LZ v3, IO-LZ v1/v2, Index-LZ v4, RAM limit + disk spillover)
-  - `rz`/`rzs`/`rzw` (Razor), `lolz`/`magic2` (LOLZ v22c4b incl. DXT/2D media filters)
-  - `xtool` `XTL0` (`xt3*`, `xt2*`, `xtl`): zlib, zstd and **preflate** (Rust port of Dirk
-    Steinke's preflate reencoder), restored by a parallel worker pool
-  - `xt` (XTool 0.9 `precomp`): container plus **reflate** (Rust port of Shelwien's closed-source
-    `hif2raw`, reverse engineered from the DLL and verified bit-exact against it)
-- **Multi-threaded streaming pipeline** with bounded in-RAM pipes, dedicated disk writer,
-  root-cause error reporting (`stage #N 'codec' failed: ...`) and `RUST_LOG=debug` tracing.
-- **External worker bridge (`farc-cls`)** for anything still missing: `arc.ini`
-  `[External compressor:*]` (stdio and temp-file workers), Windows-style paths, Wine on Unix.
-- **Headless / CLI-first**: `--json`, `--json-events` (NDJSON), exit codes `0` OK, `1` I/O,
-  `3` CRC/corruption, `4` unsupported/missing codec, `130` cancelled.
+> **Using `farc` from an AI agent, launcher, script, or as a Rust library?**
+> See **[AGENTS.md](AGENTS.md)** for the headless CLI contract (`--json` / `--json-events`), exit codes, environment variables, and `farc-core` / `farc-cls` Rust API examples.
 
-## Usage
+---
+
+## Highlights
+
+- **100% Native FitGirl Repack Pipeline**: built-in pure-Rust decoders for `lolz`/`magic2`, `rz`/`rzs`/`rzw`, `srep`, `xtool` (`XTL0` + **preflate**), `xt` (XTool 0.9 + **reflate**), `4x4`, `dispack070`, `exe`/`bcj`, `delta`, `lzma`, and `storing`.
+- **Faster than the original C++/DLL pipeline**: unpacks a full **31.6 GB / 34,088-file** repack in **~6 minutes** on a 6-core Ryzen 5 7600 — **~38% faster** than running the original `preflate_dll.dll` + `hif2raw_dll.dll` hybrid.
+- **Full CRC-32 Verification**: auto-detects both standard IEEE 802.3 (`0xEDB88320`) and custom repack-fork polynomials (e.g. `0x0895171B`), verifying every extracted file.
+- **Multi-Threaded Streaming Pipeline**: bounded in-RAM inter-stage channels, dedicated disk writer thread, path-traversal protection, and optional SREP disk spillover (`--ram-limit-mb`).
+- **Headless & Script-Ready**: `--json`, `--json-events` (NDJSON), selective extraction (`--filter`, `--exclude`, `--skip-existing`), and standardized exit codes.
+- **External Fallback**: optional `arc.ini` / `cls-*.dll` / `cls-*.so` bridge (`farc-cls`) with Wine support for any legacy or exotic external compressor.
+
+---
+
+## Real-World Benchmark
+
+Full end-to-end extraction of a 4-volume FitGirl repack (**34,088 files, 31.6 GB unpacked, full CRC-32 verification**) on an **AMD Ryzen 5 7600 (6C/12T, NVMe)** built with `RUSTFLAGS="-C target-cpu=native"`:
+
+| Volume | Method Chain | Unpacked Size | Time | Throughput |
+|---|---|---:|---:|---:|
+| `fg-01.bin` | `xt3azp+xt+srep:m3yf+magic2` | 25.79 GiB (28,346 files) | 351–360 s | ~74 MiB/s |
+| `fg-02.bin` | `srep:m3yf+4x4:b128mb:rzw` | 3.49 GiB (504 files) | 6.9 s | ~520 MiB/s |
+| `fg-03.bin` | `srep:m3yf+dispack070+delta+rzs` | 517.13 MiB (5,229 files) | 6.3 s | ~82 MiB/s |
+| `fg-04.bin` | `srep:m3yf+dispack070+delta+rzs` | 7.71 MiB (9 files) | 0.11 s | ~70 MiB/s |
+| **Total (Pure Rust)** | **All 4 volumes, zero Wine/DLLs** | **31.6 GB (34,088 files)** | **~6m 04s** | — |
+| *Reference (C++ DLL hybrid)* | *`preflate_dll.dll` + `hif2raw_dll.dll`* | *31.6 GB* | *9m 46s (586 s)* | — |
+
+---
+
+## Quick Start
+
+### Build from Source
+
+Requires Rust 1.85+ (edition 2024):
 
 ```bash
-# Build optimized release binary
+git clone https://github.com/Enn3Developer/farc.git
+cd farc
+
+# Portable release build
 cargo build --release
 
-# Inspect archive structure, CRC polynomial, and compression chains
-./target/release/farc inspect archive.bin
-./target/release/farc inspect archive.bin --json
+# Fastest local build (enables AVX2 / AVX-512 / NEON for your CPU)
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+The binary is at `./target/release/farc`.
+
+### Common Commands
+
+```bash
+# Extract an archive (all native codecs, CRC-32 verified)
+farc extract -o ./output fg-01.bin
+
+# Extract on a 8-16 GB RAM machine (spill SREP history to disk above 1 GiB)
+farc extract --ram-limit-mb 1024 -o ./output fg-01.bin
+
+# Inspect archive metadata, solid blocks, and method chains
+farc inspect fg-01.bin
 
 # List files inside an archive
-./target/release/farc list archive.bin --limit 50
-./target/release/farc list archive.bin --json
+farc list fg-01.bin
 
-# Extract with native + external arc.ini codecs and NDJSON progress events
-./target/release/farc --plugin-dir ./plugins --json-events extract -o ./out archive.bin
+# Selective extraction with globs (skip existing files)
+farc extract -o ./output --filter "*.dll" --exclude "*debug*" --skip-existing archive.bin
 
-# FitGirl-style repack with built-in decoders only: no plugin dir, arc.ini or .exe workers
-./target/release/farc extract -o ./game fg-01.bin
+# Dry-run: validate container & plan pipeline without writing to disk
+farc extract --dry-run -o ./output archive.bin
 
-# Fastest local build
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-
-# Run native throughput benchmark (64 MiB payloads)
-cargo run --release -p farc-core --example bench
+# List all built-in native codecs (and any discovered CLS plugins)
+farc codecs
 ```
+
+---
+
+## Native Codecs
+
+All built-in codecs are implemented in pure Rust (with `libz-sys` / `zstd` only for exact stream recompression in XTool):
+
+| Codec / Aliases | Description |
+|---|---|
+| `storing` | Streaming raw copy |
+| `lzma` | FreeArc raw LZMA1 stream decoder |
+| `delta` | Binary table filter (`unreorder_table` + `undiff_table`) |
+| `4x4` | Parallel multi-threaded block wrapper with ordered reassembly |
+| `exe` / `bcj` | x86 E8/E9 relative call/jump filter |
+| `dispack070` | x86 executable instruction filter |
+| `srep` | Future-LZ v3 (`m3f`/`m3yf`), IO-LZ v1/v2, Index-LZ v4 + disk spillover |
+| `rz` / `rzs` / `rzw` | Razor (2-way rANS, FSM, 14-bit adaptive CDFs) |
+| `lolz` / `magic2` / `magic2l` | LOLZ v22c4b (Core LZ, Literal Mixer, DXT1/3/5 & 2D image predictors, `mtt1` multithreading) |
+| `xtool` / `xtl` / `xt2*` / `xt3*` | XTool `XTL0` container + ZLib, Zstd, and pure-Rust **preflate** (with SIMD-accelerated match caches) |
+| `xt` | Legacy XTool 0.9 `precomp` container + pure-Rust **reflate** (`hif2raw`) |
+
+Need an unsupported external compressor? Pass `--arc-ini ./arc.ini --plugin-dir ./plugins` (and optionally `--wine-bin wine` on Linux/macOS).
+
+---
+
+## Project Structure
+
+- `crates/farc-core` — FreeArc container parser, streaming pipeline, CRC-32, and all native codecs.
+- `crates/farc-cls` — External `arc.ini` worker runner and native `ClsMain` ABI plugin host.
+- `crates/farc-cli` — Headless-first CLI binary (`farc`).
+
+For AI agents, automation, NDJSON schemas, and Rust library integration, read **[AGENTS.md](AGENTS.md)**.
+For roadmap and completed milestones, see **[TODO.md](TODO.md)**.
+
+## License
+
+Dual-licensed under **MIT OR Apache-2.0**.
