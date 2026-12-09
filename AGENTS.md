@@ -95,14 +95,16 @@ Pipeline errors report the **root-cause upstream stage** (`stage #N 'codec' fail
 
 ## 3. Using `farc-core` as a Rust Library
 
-Add `farc-core` (and optionally `farc-cls` for external `arc.ini` / CLS plugins) as path or git dependencies in `Cargo.toml`:
+Add `farc-core` (and optionally `farc-cls` for external `arc.ini` / CLS plugins) from [crates.io](https://crates.io/crates/farc-core) in `Cargo.toml`:
 
 ```toml
 [dependencies]
-farc-core = { git = "https://github.com/Enn3Developer/farc" }
+farc-core = "1.1"
 # Optional: external arc.ini / cls-*.dll / cls-*.so bridge
-farc-cls = { git = "https://github.com/Enn3Developer/farc" }
+farc-cls = "1.1"
 ```
+
+*(For the CLI binary: `cargo install farc`.)*
 
 ### Inspect & Extract an Archive
 

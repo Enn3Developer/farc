@@ -1,5 +1,10 @@
 # farc
 
+[![Crates.io](https://img.shields.io/crates/v/farc.svg)](https://crates.io/crates/farc)
+[![docs.rs](https://img.shields.io/docsrs/farc-core)](https://docs.rs/farc-core)
+[![CI](https://github.com/Enn3Developer/farc/actions/workflows/ci.yml/badge.svg)](https://github.com/Enn3Developer/farc/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/farc.svg)](#license)
+
 A blazingly fast, cross-platform **FreeArc (`.arc` / `.bin`)** unpacker and repack decompression pipeline written in **pure Rust**.
 
 `farc` unpacks modern multi-stage repacks (such as FitGirl-style `xt3azp+xt+srep:m3yf+magic2` and `srep:m3yf+4x4:b128mb:rzw` archives) **natively on Linux, macOS, and Windows** — no Wine, no `.exe` workers, no closed-source Windows DLLs.
