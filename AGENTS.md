@@ -102,9 +102,9 @@ Add `farc-core` (and optionally `farc-cls` for external `arc.ini` / CLS plugins)
 
 ```toml
 [dependencies]
-farc-core = "1.2"
+farc-core = "1.3"
 # Optional: external arc.ini / cls-*.dll / cls-*.so bridge
-farc-cls = "1.2"
+farc-cls = "1.3"
 ```
 
 *(For the CLI binary: `cargo install farc`.)*

@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "farc"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "farc-c"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "farc-core",
  "serde_json",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "farc-cls"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "farc-core",
  "libc",
@@ -235,11 +235,12 @@ dependencies = [
 
 [[package]]
 name = "farc-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "crc32fast",
  "libz-sys",
  "lzma-rs",
+ "ppmd-rust",
  "serde",
  "thiserror",
  "tracing",
@@ -414,6 +415,12 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "ppmd-rust"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd4acc8d264ea385db64ccfdcdfd5909ee9eda0975666723d59f3bfec80b3611"
 
 [[package]]
 name = "proc-macro2"

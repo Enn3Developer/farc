@@ -13,6 +13,7 @@ description = "Pure-Rust FreeArc (.arc / .bin) parser, streaming decompression p
 crc32fast.workspace = true
 libz-sys.workspace = true
 lzma-rs.workspace = true
+ppmd-rust.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{
+use crate::codecs::{TorCodec, PpmdCodec, MmCodec, RepCodec, 
     DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec,
     XToolCodec, Xt09Codec,
 };
@@ -208,6 +208,12 @@ impl CodecRegistry {
         registry.register(exe.clone());
         registry.register_alias("bcj", exe);
         registry.register(Arc::new(SrepCodec::new()));
+        registry.register(Arc::new(RepCodec));
+        registry.register(Arc::new(MmCodec));
+        registry.register(Arc::new(PpmdCodec));
+        let tor = Arc::new(TorCodec);
+        registry.register(tor.clone());
+        registry.register_alias("tornado", tor);
         let rz = Arc::new(RzCodec);
         registry.register(rz.clone());
         registry.register_alias("rzs", rz.clone());
@@ -215,7 +221,10 @@ impl CodecRegistry {
         registry.register(Arc::new(Xt09Codec));
         let xtool = Arc::new(XToolCodec);
         registry.register(xtool.clone());
-        for alias in ["xtl", "xt2", "xt2p", "xt3", "xt3p", "xt3zp", "xt3azp"] {
+        for alias in [
+            "xtl", "xt2", "xt2p", "xt2png", "xt2z", "xt2lz4", "xt2zstd",
+            "xt3", "xt3p", "xt3png", "xt3zp", "xt3azp", "xt3lz4", "xt3zstd",
+        ] {
             registry.register_alias(alias, xtool.clone());
         }
         let lolz = Arc::new(LolzCodec::new());
@@ -248,12 +257,25 @@ impl CodecRegistry {
     }
 
     pub fn get(&self, name: &str) -> Result<Arc<dyn CodecDecoder>> {
-        self.codecs
-            .read()
-            .unwrap()
-            .get(&name.to_lowercase())
-            .cloned()
-            .ok_or_else(|| FarcError::UnsupportedCodec(name.to_string()))
+        let lower = name.to_lowercase();
+        let map = self.codecs.read().unwrap();
+        if let Some(codec) = map.get(&lower) {
+            return Ok(codec.clone());
+        }
+        // Repacks routinely name XTool arc.ini profiles after their flags
+        // (e.g. `xt2png`, `xt2lz4`, `xt3png`, `xtool_zlib`). Route any
+        // `xt2*` / `xt3*` / `xtl*` / `xtool*` name to the registered XTool
+        // decoder unless explicitly overridden in the registry.
+        if lower.starts_with("xt2")
+            || lower.starts_with("xt3")
+            || lower.starts_with("xtl")
+            || lower.starts_with("xtool")
+        {
+            if let Some(xtool) = map.get("xtool") {
+                return Ok(xtool.clone());
+            }
+        }
+        Err(FarcError::UnsupportedCodec(name.to_string()))
     }
 
     pub fn list(&self) -> Vec<CodecInfo> {

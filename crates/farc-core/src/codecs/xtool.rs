@@ -98,6 +98,7 @@ impl StreamHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestorerFamily {
     Zlib,
+    Lz4,
     Zstd,
     Unsupported(u8),
 }
@@ -109,7 +110,8 @@ enum RestorerFamily {
 /// both generations cleanly.
 fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
     let m = method.to_ascii_lowercase();
-    let has_zlib = m.contains("zlib") || m.contains("preflate") || m.contains("reflate");
+    let has_zlib =
+        m.contains("zlib") || m.contains("preflate") || m.contains("reflate") || m.contains("png");
     let has_zstd = m.contains("zstd");
     let has_lz4 = m.contains("lz4");
 
@@ -122,12 +124,18 @@ fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
             }
         }
         7 => {
-            if has_zlib && !has_lz4 {
+            if has_lz4 && !has_zlib {
+                RestorerFamily::Lz4
+            } else if has_zlib && !has_lz4 {
                 RestorerFamily::Zlib
+            } else if has_lz4 {
+                // XTool 0.7 assigns ZLib=6, LZ4=7.
+                RestorerFamily::Lz4
             } else {
                 RestorerFamily::Unsupported(codec_id)
             }
         }
+        8 if has_lz4 => RestorerFamily::Lz4,
         9 | 10 if has_zstd => RestorerFamily::Zstd,
         _ => RestorerFamily::Unsupported(codec_id),
     }
@@ -245,6 +253,146 @@ fn restore_preflate(unpacked: &[u8], diff: &[u8], old_size: usize) -> Result<Vec
     }
 }
 
+/// Exact deflate reconstruction via the pure-Rust `reflate` (`hif2raw`) engine
+/// (XTool `reflate` sub-codec, `PrecompZLib.pas::REFLATE_CODEC`).
+fn restore_reflate(unpacked: &[u8], hif: &[u8], old_size: usize, option: i32) -> Result<Vec<u8>> {
+    let level = get_bits(option, 3, 7) as u8;
+    super::reflate::hif2raw(level, unpacked, hif, old_size).map_err(|reason| {
+        FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool reflate: {reason}"),
+        }
+    })
+}
+
+/// Pure-Rust port of `PrecompZLib.pas::DecodePNG` (XTool `png` sub-codec).
+///
+/// XTool's `EncodePNG` bumps the 8-byte PNG signature by +1 (LE u64), writes all
+/// non-`IDAT` chunks verbatim, writes only the 8-byte header + 4-byte CRC for
+/// each `IDAT` chunk, and appends all `IDAT` payloads contiguously after `IEND`
+/// so a nested deflate/preflate/reflate pass can precompress them as one stream.
+/// `restore_png` reverses this layout bit-for-bit.
+fn restore_png(input: &[u8], old_size: usize) -> Result<Vec<u8>> {
+    const PNG_SIG: u64 = 0x0A1A_0A0D_474E_5089;
+    const PNG_SIG_ENCODED: u64 = PNG_SIG.wrapping_add(1);
+    const PNG_HDR: [u8; 4] = *b"IHDR";
+    const PNG_DAT: [u8; 4] = *b"IDAT";
+    const PNG_END: [u8; 4] = *b"IEND";
+
+    if input.len() < 16 || old_size < 16 {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: "xtool png stream too short".to_string(),
+        });
+    }
+    let sig = u64::from_le_bytes(input[0..8].try_into().unwrap());
+    if sig != PNG_SIG_ENCODED || input[12..16] != PNG_HDR {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: "xtool png invalid encoded PNG signature or missing IHDR".to_string(),
+        });
+    }
+
+    // Pass 1: locate `IEND` and compute the start offset of the trailing `IDAT`
+    // payload region (`read_pos`), validating every chunk length against bounds.
+    let mut cur1: usize = 8;
+    let mut cur2: usize = 8;
+    let read_pos: usize;
+    loop {
+        if cur1.checked_add(8).is_none_or(|e| e > input.len()) {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "xtool png truncated chunk header".to_string(),
+            });
+        }
+        let chunk_len = u32::from_be_bytes(input[cur1..cur1 + 4].try_into().unwrap()) as usize;
+        let tag = &input[cur1 + 4..cur1 + 8];
+        let full_chunk = 8usize
+            .checked_add(chunk_len)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "xtool png chunk size overflow".to_string(),
+            })?;
+        if tag == PNG_END {
+            cur1 = cur1.checked_add(full_chunk).ok_or_else(|| FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "xtool png IEND offset overflow".to_string(),
+            })?;
+            cur2 = cur2.checked_add(full_chunk).ok_or_else(|| FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "xtool png output size overflow".to_string(),
+            })?;
+            if cur1 > input.len() {
+                return Err(FarcError::CorruptedBlock {
+                    offset: 0,
+                    reason: "xtool png truncated IEND chunk".to_string(),
+                });
+            }
+            read_pos = cur1;
+            break;
+        }
+        let step1 = if tag == PNG_DAT { 12 } else { full_chunk };
+        cur1 = cur1.checked_add(step1).ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: "xtool png offset overflow".to_string(),
+        })?;
+        cur2 = cur2.checked_add(full_chunk).ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: "xtool png output size overflow".to_string(),
+        })?;
+        if cur1 > input.len() || cur2 > old_size {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "xtool png chunk exceeds stream bounds".to_string(),
+            });
+        }
+    }
+
+    if cur2 != old_size {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool png restored size mismatch: got {cur2} expected {old_size}"),
+        });
+    }
+
+    // Pass 2: rebuild original PNG with restored signature and re-interleaved IDAT payloads.
+    let mut out = vec![0u8; old_size];
+    out[0..8].copy_from_slice(&PNG_SIG.to_le_bytes());
+    let mut c1: usize = 8;
+    let mut c2: usize = 8;
+    let mut rp: usize = read_pos;
+    loop {
+        let chunk_len = u32::from_be_bytes(input[c1..c1 + 4].try_into().unwrap()) as usize;
+        let tag = &input[c1 + 4..c1 + 8];
+        let full_chunk = 8 + chunk_len + 4;
+        if tag == PNG_END {
+            out[c2..c2 + full_chunk].copy_from_slice(&input[c1..c1 + full_chunk]);
+            break;
+        }
+        if tag == PNG_DAT {
+            if rp.checked_add(chunk_len).is_none_or(|e| e > input.len()) {
+                return Err(FarcError::CorruptedBlock {
+                    offset: 0,
+                    reason: "xtool png trailing IDAT payload truncated".to_string(),
+                });
+            }
+            out[c2..c2 + 8].copy_from_slice(&input[c1..c1 + 8]);
+            out[c2 + 8..c2 + 8 + chunk_len].copy_from_slice(&input[rp..rp + chunk_len]);
+            out[c2 + 8 + chunk_len..c2 + 12 + chunk_len].copy_from_slice(&input[c1 + 8..c1 + 12]);
+            rp += chunk_len;
+            c1 += 12;
+            c2 += full_chunk;
+        } else {
+            out[c2..c2 + full_chunk].copy_from_slice(&input[c1..c1 + full_chunk]);
+            c1 += full_chunk;
+            c2 += full_chunk;
+        }
+    }
+
+    Ok(out)
+}
+
 fn restore_stream(
     family: RestorerFamily,
     input: &[u8],
@@ -257,7 +405,13 @@ fn restore_stream(
             let sub = get_bits(sh.option, 0, 3);
             match sub {
                 0 => restore_zlib_raw(input, old_size, sh.option),
-                1 => Err(FarcError::UnsupportedCodec("xtool:reflate".to_string())),
+                1 => {
+                    let hif = ext.ok_or_else(|| FarcError::CorruptedBlock {
+                        offset: 0,
+                        reason: "xtool reflate stream without hif reconstruction data".to_string(),
+                    })?;
+                    restore_reflate(input, hif, old_size, sh.option)
+                }
                 2 => {
                     let diff = ext.ok_or_else(|| FarcError::CorruptedBlock {
                         offset: 0,
@@ -265,15 +419,90 @@ fn restore_stream(
                     })?;
                     restore_preflate(input, diff, old_size)
                 }
-                3 => Err(FarcError::UnsupportedCodec("xtool:png".to_string())),
+                3 => restore_png(input, old_size),
                 other => Err(FarcError::UnsupportedCodec(format!("xtool:zlib_sub_{other}"))),
             }
         }
+        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option),
         RestorerFamily::Zstd => restore_zstd(input, old_size, sh.option),
         RestorerFamily::Unsupported(id) => Err(FarcError::UnsupportedCodec(format!(
             "xtool:codec_id_{id}"
         ))),
     }
+}
+
+/// Apply an XTool Zstd prefix-dictionary diff patch (`common/Utils.pas::DecodePatch`).
+fn decode_xtool_patch(patch: &[u8], base: &[u8], expected_size: usize) -> Result<Vec<u8>> {
+    let mut dec = zstd::bulk::Decompressor::with_dictionary(base).map_err(|e| {
+        FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool patch decompressor init failed: {e}"),
+        }
+    })?;
+    let out = dec.decompress(patch, expected_size).map_err(|e| {
+        FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool patch decompress failed: {e}"),
+        }
+    })?;
+    if out.len() != expected_size {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!(
+                "xtool patch restored size mismatch: got {} expected {expected_size}",
+                out.len()
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// Pure-Rust port of `PrecompLZ4.pas::LZ4Restore` (`lz4`, `lz4hc`, `lz4f` + optional patch).
+fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32) -> Result<Vec<u8>> {
+    let sub = get_bits(option, 0, 3);
+    let recompressed = match sub {
+        0 => {
+            // LZ4_CODEC: acceleration = bits[7..14], block_kb = bits[15..28]
+            let accel = get_bits(option, 7, 7).max(1);
+            let block_kb = get_bits(option, 15, 13).max(0) as usize;
+            super::lz4_ref::compress_fast(input, accel, block_kb)
+        }
+        1 => {
+            // LZ4HC_CODEC: level = bits[3..7], block_kb = bits[15..28]
+            let level = get_bits(option, 3, 4);
+            let block_kb = get_bits(option, 15, 13).max(0) as usize;
+            super::lz4_ref::compress_hc(input, level, block_kb)
+        }
+        2 => {
+            // LZ4F_CODEC: level = bits[3..7], blockMode = bit 14, blockSizeID = bits[15..28] + 4
+            let level = get_bits(option, 3, 4);
+            let block_mode = get_bits(option, 14, 1).max(0) as u32;
+            let block_size_id = (get_bits(option, 15, 13).max(0) as u32).saturating_add(4);
+            super::lz4_ref::compress_frame(input, level, block_size_id, block_mode)
+        }
+        other => {
+            return Err(FarcError::UnsupportedCodec(format!("xtool:lz4_sub_{other}")));
+        }
+    };
+
+    if get_bits(option, 31, 1) == 1 {
+        let patch = ext.ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: "xtool lz4 patched stream missing patch payload".to_string(),
+        })?;
+        return decode_xtool_patch(patch, &recompressed, old_size);
+    }
+
+    if recompressed.len() != old_size {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!(
+                "xtool lz4 restored size mismatch: got {} expected {old_size}",
+                recompressed.len()
+            ),
+        });
+    }
+    Ok(recompressed)
 }
 
 /// Split a stream's block slice into (main, ext) and resolve nested XTool chunks, then restore it.
@@ -1010,6 +1239,156 @@ mod tests {
         let data = b"abcabcabcabcabc-preflate".repeat(100);
         let deflate = deflate_raw(&data, 6, 8);
         assert!(restore_preflate(&data, b"\xff\xff\xff\xff", deflate.len()).is_err());
+    }
+
+    fn make_png_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        // Synthetic CRC (XTool DecodePNG copies CRC verbatim without recomputing)
+        out.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        out
+    }
+
+    fn encode_xtool_png(png: &[u8]) -> Vec<u8> {
+        // Mirror PrecompZLib.pas::EncodePNG
+        let mut out = Vec::with_capacity(png.len());
+        let sig = u64::from_le_bytes(png[0..8].try_into().unwrap()).wrapping_add(1);
+        out.extend_from_slice(&sig.to_le_bytes());
+        let mut idat_payloads = Vec::new();
+        let mut pos = 8;
+        while pos < png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let tag = &png[pos + 4..pos + 8];
+            let full = 8 + len + 4;
+            if tag == b"IDAT" {
+                out.extend_from_slice(&png[pos..pos + 8]);
+                out.extend_from_slice(&png[pos + 8 + len..pos + full]);
+                idat_payloads.extend_from_slice(&png[pos + 8..pos + 8 + len]);
+            } else {
+                out.extend_from_slice(&png[pos..pos + full]);
+            }
+            pos += full;
+            if tag == b"IEND" {
+                break;
+            }
+        }
+        out.extend_from_slice(&idat_payloads);
+        out
+    }
+
+    #[test]
+    fn restore_png_roundtrip_multi_idat_and_xtl0_container() {
+        // Build a synthetic PNG with IHDR, tEXt, two IDAT chunks, and IEND.
+        let mut png = Vec::new();
+        png.extend_from_slice(&0x0A1A_0A0D_474E_5089u64.to_le_bytes());
+        png.extend_from_slice(&make_png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+        png.extend_from_slice(&make_png_chunk(b"tEXt", b"Comment\0farc-test"));
+        png.extend_from_slice(&make_png_chunk(b"IDAT", b"first-idat-payload-bytes"));
+        png.extend_from_slice(&make_png_chunk(b"IDAT", b"second-idat-chunk-1234567890"));
+        png.extend_from_slice(&make_png_chunk(b"IEND", b""));
+
+        let encoded = encode_xtool_png(&png);
+        assert_eq!(encoded.len(), png.len());
+        assert_ne!(encoded, png);
+
+        // Direct restore_png check
+        let restored = restore_png(&encoded, png.len()).unwrap();
+        assert_eq!(restored, png);
+
+        // Full XTL0 container check with method = "png+preflate" and codec_id = 6, option = 3 (PNG_CODEC)
+        let mut xtl = Vec::new();
+        xtl.extend_from_slice(&XTOOL_MAGIC);
+        xtl.extend_from_slice(&1i32.to_le_bytes()); // depth
+        let method = b"png+preflate";
+        xtl.push(method.len() as u8);
+        xtl.extend_from_slice(method);
+        xtl.extend_from_slice(&0i32.to_le_bytes()); // resources count
+        xtl.extend_from_slice(&(-2i32).to_le_bytes()); // store_dd
+        xtl.push(0); // compressed = raw
+
+        // One chunk containing [prefix gap][PNG stream][suffix gap]
+        let prefix = b"HDR!";
+        let suffix = b"!END";
+        xtl.extend_from_slice(&0i32.to_le_bytes()); // chunk resources
+        xtl.extend_from_slice(&1i32.to_le_bytes()); // stream_count = 1
+        xtl.extend_from_slice(&(encoded.len() as i64).to_le_bytes()); // block_size
+        // 18-byte TStreamHeader: kind=0, old_size, new_size, resource=0, codec=6 (ZLib), option=3 (PNG)
+        xtl.push(0);
+        xtl.extend_from_slice(&(png.len() as i32).to_le_bytes());
+        xtl.extend_from_slice(&(encoded.len() as i32).to_le_bytes());
+        xtl.extend_from_slice(&0i32.to_le_bytes());
+        xtl.push(6);
+        xtl.extend_from_slice(&3i32.to_le_bytes());
+        // Stream block payload
+        xtl.extend_from_slice(&encoded);
+        // Interleaved raw gaps: prefix before stream 0, then suffix after stream 0
+        xtl.extend_from_slice(&(prefix.len() as i32).to_le_bytes());
+        xtl.extend_from_slice(prefix);
+        xtl.extend_from_slice(&(suffix.len() as i32).to_le_bytes());
+        xtl.extend_from_slice(suffix);
+        // End-of-chunks sentinel (stream_count = -1)
+        xtl.extend_from_slice(&0i32.to_le_bytes());
+        xtl.extend_from_slice(&(-1i32).to_le_bytes());
+
+        let mut decoded = Vec::new();
+        decode_xtool_stream(&mut Cursor::new(&xtl), &mut decoded).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(prefix);
+        expected.extend_from_slice(&png);
+        expected.extend_from_slice(suffix);
+        assert_eq!(decoded, expected);
+
+        // Corrupt PNG inputs must return Err, never panic
+        assert!(restore_png(&encoded[..10], png.len()).is_err());
+        assert!(restore_png(&encoded[..encoded.len() - 5], png.len()).is_err());
+        let mut bad_sig = encoded.clone();
+        bad_sig[0] ^= 0xFF;
+        assert!(restore_png(&bad_sig, png.len()).is_err());
+    }
+
+    #[test]
+    fn restore_lz4_fast_hc_frame_and_patched() {
+        let payload = b"XTool LZ4 precompression test payload! ".repeat(64);
+
+        // LZ4_CODEC (sub=0, accel=1, block_kb=0)
+        let opt_fast: i32 = 0 | (1 << 7);
+        let expected_fast = super::super::lz4_ref::compress_fast(&payload, 1, 0);
+        let got_fast = restore_lz4(&payload, None, expected_fast.len(), opt_fast).unwrap();
+        assert_eq!(got_fast, expected_fast);
+
+        // LZ4HC_CODEC (sub=1, level=6, block_kb=0)
+        let opt_hc: i32 = 1 | (6 << 3);
+        let expected_hc = super::super::lz4_ref::compress_hc(&payload, 6, 0);
+        let got_hc = restore_lz4(&payload, None, expected_hc.len(), opt_hc).unwrap();
+        assert_eq!(got_hc, expected_hc);
+
+        // LZ4F_CODEC (sub=2, level=4, block_mode=1, block_size_id=4 => raw 0)
+        let opt_frame: i32 = 2 | (4 << 3) | (1 << 14);
+        let expected_frame = super::super::lz4_ref::compress_frame(&payload, 4, 4, 1);
+        let got_frame = restore_lz4(&payload, None, expected_frame.len(), opt_frame).unwrap();
+        assert_eq!(got_frame, expected_frame);
+
+        // Patched stream (bit 31 = 1) using Zstd dictionary patch against recompressed base
+        let mut target = expected_fast.clone();
+        target[5] ^= 0x55;
+        let mut comp = zstd::bulk::Compressor::with_dictionary(1, &expected_fast).unwrap();
+        let patch = comp.compress(&target).unwrap();
+        let opt_patched: i32 = opt_fast | (1i32 << 31);
+        let got_patched = restore_lz4(&payload, Some(&patch), target.len(), opt_patched).unwrap();
+        assert_eq!(got_patched, target);
+    }
+
+    #[test]
+    fn registry_routes_xt2png_and_xtool_variants() {
+        let reg = crate::codec::CodecRegistry::with_builtins();
+        for name in ["xt2png", "XT2PNG", "xt3png", "xt2lz4", "xt2custom", "xtool_png"] {
+            let c = reg.get(name).unwrap_or_else(|e| panic!("failed for {name}: {e}"));
+            assert_eq!(c.info().name, "xtool");
+        }
+        // `xt` must still resolve to Xt09Codec, not XToolCodec.
+        assert_eq!(reg.get("xt").unwrap().info().name, "xt");
     }
 }
 

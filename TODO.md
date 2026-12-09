@@ -49,14 +49,29 @@
 
 ---
 
-## Upcoming Roadmap (`v1.3.0`+)
+### v1.3.0 — Pure-Rust Codec Expansion (`xt2png`, XTool LZ4/Reflate, `rep`, `mm`, `ppmd`, `tor`) ✅
+
+- [x] **XTool `png` (`xt2png`), `reflate`, `lz4` & wildcard alias routing**:
+  - Automatic routing for all `xt2*`, `xt3*`, `xtl*`, and `xtool*` repack profiles (fixing `xt2png` in real FitGirl repacks such as *DOOM I + II Enhanced*) while preserving explicit `--arc-ini` overrides and `xt` (`Xt09Codec`).
+  - Pure-Rust, zero-`unsafe` `xtool:png` (`PrecompZLib.pas::DecodePNG`) IDAT chunk re-interleaver.
+  - Wired native pure-Rust `reflate` (`hif2raw`) engine into `XTL0` (`xtool:reflate`).
+  - Pure-Rust `xtool:lz4` restorer (`lz4`, `lz4hc`, `lz4f`) + XTool Zstd prefix-dictionary diff patcher (`DecodePatch`, option bit 31).
+- [x] **Legacy FreeArc codecs (100% pure Rust, zero `unsafe`)**:
+  - `rep`: long-range LZ77 deduplicator with lazy circular dictionary (anti-OOM).
+  - `mm`: 8/16/24/32-bit multimedia channel-delta filter + passthrough mode.
+  - `ppmd`: PPMd Variant I rev. 1 (PPMd8) statistical decoder with FreeArc parameter parsing (`order`, `mem`, `r0`/`r1`).
+  - `tor` (`tornado`): full Tornado LZ77 decoder supporting all 4 entropy backends (`BYTECODER`, `BITCODER`, `HUFCODER`, `ARICODER`) and `DataTables` undiffing.
+- [x] **Adversarial corruption hardening**: all new codecs verified under `ulimit -v 1 GiB` with zero panics and zero OOMs.
+
+---
+
+## Upcoming Roadmap (`v1.4.0`+)
 
 ### CLI & Container Features
 - [ ] **Encrypted archives**: FreeArc header/block decryption (AES / Twofish / Serpent) via `--password`, `FARC_PASSWORD`, or stdin.
 
 ### Additional Codecs & Performance
-- [ ] **XTool extensions**: optional LZ4 / Oodle (`ooz`) and `png` plugins, plus wiring the native `reflate` engine into `XTL0` sub-codecs.
-- [ ] **Legacy FreeArc codecs**: `tor` (Tornado), `rep`, `mm` (multimedia), and `ppmd` for broad historical `.arc` compatibility.
+- [ ] **XTool Oodle (`ooz`) plugin**: optional Oodle/Kraken restorer for Oodle-heavy repacks.
 - [ ] **Legacy LOLZ modes**: `cm_mode != 0`, `ldmf`, `rolz_mode != 0`, and `media_mode 9..=13` (currently supported via `--arc-ini`).
 - [ ] **Optional high-speed LZMA1/LZMA2**: evaluate a `fast-lzma` feature flag (`liblzma` / `lzma-rust2`) for very large LZMA solid blocks.
 

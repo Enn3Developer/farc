@@ -164,6 +164,10 @@ fn lolz_rz_xtool_xt09_survive_random_and_magic_prefixed_inputs() {
     let exe = reg.get("exe").unwrap();
     let delta = reg.get("delta").unwrap();
     let lzma = reg.get("lzma").unwrap();
+    let rep = reg.get("rep").unwrap();
+    let mm = reg.get("mm").unwrap();
+    let ppmd = reg.get("ppmd").unwrap();
+    let tor = reg.get("tor").unwrap();
 
     for i in 0..48 {
         let len = (rng.next_u64() % 256) as usize;
@@ -177,6 +181,18 @@ fn lolz_rz_xtool_xt09_survive_random_and_magic_prefixed_inputs() {
         let _ = exe.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
         let _ = delta.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
         let _ = lzma.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
+        let _ = rep.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
+        let _ = mm.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
+        let _ = ppmd.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &["o6".into(), "m1m".into()], Some(1024));
+        let _ = tor.decode(&mut Cursor::new(&data), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
+        for method in 1u8..=4u8 {
+            let mut tbuf = Vec::with_capacity(6 + len);
+            tbuf.push(method);
+            tbuf.push(3);
+            tbuf.extend_from_slice(&4096u32.to_le_bytes());
+            tbuf.extend_from_slice(&data);
+            let _ = tor.decode(&mut Cursor::new(&tbuf), &mut CappedWriter::new(64 * 1024), &[], Some(1024));
+        }
 
         // XTL0 magic-prefixed fuzz input for XTool
         let mut xtl = Vec::with_capacity(4 + len);
