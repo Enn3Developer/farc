@@ -31,6 +31,17 @@ pub enum FarcError {
     #[error("operation cancelled by signal")]
     Cancelled,
 
+    /// Tail slice passed to `open_archive_from_tail*` did not reach back far enough to cover
+    /// the archive's footer or directory control blocks. Fetch from `required_offset` to EOF
+    /// and retry.
+    #[error(
+        "tail slice starting at offset {tail_start:#x} is too short; need archive bytes starting at offset {required_offset:#x}"
+    )]
+    NeedMoreTailBytes {
+        required_offset: u64,
+        tail_start: u64,
+    },
+
     /// A codec stage of a solid-block pipeline failed; wraps the stage's own error.
     #[error("stage #{index} '{codec}' failed: {source}")]
     Stage {

@@ -563,6 +563,217 @@ fn select_root_cause<T>(upstream: Vec<FarcError>, consumer: Result<T>) -> Result
     }
 }
 
+/// Discard exactly `count` bytes from a forward-only stream, honoring cooperative cancellation.
+fn skip_exact<R: Read>(
+    reader: &mut R,
+    mut count: u64,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> Result<()> {
+    let mut discard = [0u8; 64 * 1024];
+    while count > 0 {
+        if is_cancelled(cancel) {
+            return Err(FarcError::Cancelled);
+        }
+        let want = (count as usize).min(discard.len());
+        let n = reader.read(&mut discard[..want])?;
+        if n == 0 {
+            return Err(FarcError::UnexpectedEof("skipping archive stream gap"));
+        }
+        count -= n as u64;
+    }
+    Ok(())
+}
+
+/// Returns `true` if at least one entry in `meta.data_blocks[block_index]` matches the active
+/// `include_globs` / `exclude_globs` in `options`.
+///
+/// Useful for streaming downloaders calling [`extract_block_from_reader`] so filtered-out solid
+/// blocks can be skipped before downloading them.
+pub fn block_has_selected_files(
+    meta: &ArchiveMetadata,
+    block_index: usize,
+    options: &ExtractOptions,
+) -> bool {
+    meta.files
+        .iter()
+        .filter(|f| f.data_block_index == block_index)
+        .any(|f| should_extract_path(&f.path, options))
+}
+
+/// Core solid-block pipeline runner reading up to `block.comp_size` compressed bytes sequentially
+/// from `reader` (no `Seek` required).
+///
+/// Returns `(files_extracted, files_skipped, dirs_created, compressed_bytes_consumed)`.
+#[allow(clippy::too_many_arguments)]
+fn extract_single_block_stream<R, F>(
+    reader: &mut R,
+    block: &crate::format::DataBlockInfo,
+    block_files: &[&FileEntry],
+    registry: &CodecRegistry,
+    options: &ExtractOptions,
+    hasher: Option<&Crc32Hasher>,
+    total_archive_orig: u64,
+    total_bytes_written: &mut u64,
+    start_time: Instant,
+    on_event: &mut F,
+) -> Result<(usize, usize, usize, u64)>
+where
+    R: Read + Send,
+    F: FnMut(ProgressEvent),
+{
+    // Resolve all codecs in decompression order up front so missing codecs fail immediately.
+    let stages: Vec<_> = block
+        .compressor
+        .decompression_order()
+        .map(|spec| Ok((spec.clone(), registry.get(&spec.name)?)))
+        .collect::<Result<Vec<_>>>()?;
+
+    on_event(ProgressEvent::StageStarted {
+        stage: format!("block#{}", block.index),
+        codec: block.compressor.to_string(),
+    });
+
+    let reader_ref: &mut R = &mut *reader;
+
+    // Build a multi-threaded in-RAM streaming pipeline with pooled chunk buffers:
+    //   [archive reader] -> stage 0 -> stage 1 -> ... -> [SolidFileWriter]
+    let stage_count = stages.len();
+    let (mut first_writer, first_reader) = make_pipe();
+
+    std::thread::scope(|scope| {
+        // Producer thread: streams at most `block.comp_size` bytes from archive into `first_writer`.
+        let comp_size = block.comp_size;
+        let cancel_prod = options.cancel.clone();
+        let producer_handle = scope.spawn(move || -> (u64, Result<()>) {
+            let mut limited = reader_ref.take(comp_size);
+            let mut buf = vec![0u8; PIPE_CHUNK_SIZE];
+            let res = (|| -> Result<()> {
+                loop {
+                    if is_cancelled(&cancel_prod) {
+                        return Err(FarcError::Cancelled);
+                    }
+                    let n = limited.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    first_writer.write_all(&buf[..n])?;
+                }
+                first_writer.flush()?;
+                Ok(())
+            })();
+            let consumed = comp_size - limited.limit();
+            (consumed, res)
+        });
+
+        // Chain codec worker threads connected by bounded, buffer-pooled RAM pipes.
+        let mut prev_reader = first_reader;
+        let mut stage_handles = Vec::with_capacity(stage_count);
+
+        for (idx, (spec, decoder)) in stages.into_iter().enumerate() {
+            let (mut stage_out, next_reader) = make_pipe();
+            let expected_orig = if idx + 1 == stage_count {
+                Some(block.total_orig_size)
+            } else {
+                None
+            };
+
+            let mut stage_in = prev_reader;
+            let block_index = block.index;
+            let handle = scope.spawn(move || -> Result<u64> {
+                let started = Instant::now();
+                tracing::debug!(block = block_index, stage = idx, codec = %spec, "stage started");
+                let res = decoder
+                    .decode(&mut stage_in, &mut stage_out, &spec.params, expected_orig)
+                    .and_then(|written| {
+                        stage_out.flush()?;
+                        Ok(written)
+                    });
+                match &res {
+                    Ok(written) => tracing::debug!(
+                        block = block_index,
+                        stage = idx,
+                        codec = %spec,
+                        bytes_out = written,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "stage finished"
+                    ),
+                    Err(e) => tracing::debug!(
+                        block = block_index,
+                        stage = idx,
+                        codec = %spec,
+                        error = %e,
+                        "stage failed"
+                    ),
+                }
+                res.map_err(|e| FarcError::Stage {
+                    index: idx,
+                    codec: spec.to_string(),
+                    source: Box::new(e),
+                })
+            });
+
+            stage_handles.push(handle);
+            prev_reader = next_reader;
+        }
+
+        // Consumer (current thread): writes files to disk and verifies per-file CRC-32.
+        let mut final_reader = prev_reader;
+        let write_res = write_solid_files(
+            &mut final_reader,
+            block_files,
+            options,
+            hasher,
+            total_archive_orig,
+            total_bytes_written,
+            start_time,
+            on_event,
+        );
+
+        // Drop final_reader so any upstream stage still writing gets BrokenPipe cleanly on error.
+        drop(final_reader);
+
+        // Join everything, then report the *root cause*: the most upstream failure that is not
+        // merely a reaction to a downstream consumer closing its pipe.
+        let mut upstream_errors: Vec<FarcError> = Vec::new();
+        let mut comp_consumed = 0u64;
+        match producer_handle.join() {
+            Ok((consumed, Ok(()))) => {
+                comp_consumed = consumed;
+            }
+            Ok((consumed, Err(e))) => {
+                comp_consumed = consumed;
+                upstream_errors.push(e);
+            }
+            Err(_) => upstream_errors.push(FarcError::CorruptedBlock {
+                offset: block.offset,
+                reason: "archive reader thread panicked".to_string(),
+            }),
+        }
+        for (idx, handle) in stage_handles.into_iter().enumerate() {
+            match handle.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => upstream_errors.push(e),
+                Err(_) => upstream_errors.push(FarcError::Stage {
+                    index: idx,
+                    codec: block
+                        .compressor
+                        .decompression_order()
+                        .nth(idx)
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                    source: Box::new(FarcError::CorruptedBlock {
+                        offset: block.offset,
+                        reason: "codec stage thread panicked".to_string(),
+                    }),
+                }),
+            }
+        }
+
+        let (f_cnt, s_cnt, d_cnt) = select_root_cause(upstream_errors, write_res)?;
+        Ok((f_cnt, s_cnt, d_cnt, comp_consumed))
+    })
+}
+
 /// Extract all solid blocks of an already-opened FreeArc archive using a multi-threaded
 /// in-RAM streaming pipeline.
 pub fn extract_archive<R, F>(
@@ -601,10 +812,10 @@ where
         }
 
         // Fast skip if no entry in this solid block matches the active include/exclude filters!
-        let any_selected = block_files
+        if !block_files
             .iter()
-            .any(|f| should_extract_path(&f.path, options));
-        if !any_selected {
+            .any(|f| should_extract_path(&f.path, options))
+        {
             total_files_skipped += block_files.iter().filter(|f| !f.is_dir).count();
             continue;
         }
@@ -628,102 +839,195 @@ where
             continue;
         }
 
-        // Resolve all codecs in decompression order up front so missing codecs fail immediately.
-        let stages: Vec<_> = block
-            .compressor
-            .decompression_order()
-            .map(|spec| Ok((spec.clone(), registry.get(&spec.name)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        on_event(ProgressEvent::StageStarted {
-            stage: format!("block#{}", block.index),
-            codec: block.compressor.to_string(),
-        });
-
         reader.seek(SeekFrom::Start(block.offset))?;
-        let reader_ref: &mut R = &mut *reader;
+        let (f_cnt, s_cnt, d_cnt, _consumed) = extract_single_block_stream(
+            reader,
+            block,
+            &block_files,
+            registry,
+            options,
+            hasher.as_ref(),
+            meta.total_orig_size,
+            &mut total_bytes_written,
+            start_time,
+            &mut on_event,
+        )?;
+        total_files_extracted += f_cnt;
+        total_files_skipped += s_cnt;
+        total_dirs_created += d_cnt;
+    }
 
-        // Build a multi-threaded in-RAM streaming pipeline with pooled chunk buffers:
-        //   [archive reader] -> stage 0 -> stage 1 -> ... -> [SolidFileWriter]
-        let stage_count = stages.len();
-        let (mut first_writer, first_reader) = make_pipe();
+    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+    on_event(ProgressEvent::Completed {
+        elapsed_ms,
+        total_written: total_bytes_written,
+    });
 
-        let block_result: Result<(usize, usize, usize)> = std::thread::scope(|scope| {
-            // Producer thread: streams exact `block.comp_size` bytes from archive into `first_writer`.
-            let comp_size = block.comp_size;
-            let cancel_prod = options.cancel.clone();
-            let producer_handle = scope.spawn(move || -> Result<()> {
-                let mut limited = reader_ref.take(comp_size);
-                let mut buf = vec![0u8; PIPE_CHUNK_SIZE];
-                loop {
-                    if is_cancelled(&cancel_prod) {
-                        return Err(FarcError::Cancelled);
-                    }
-                    let n = limited.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    first_writer.write_all(&buf[..n])?;
-                }
-                first_writer.flush()?;
-                Ok(())
-            });
+    Ok(ExtractReport {
+        files_extracted: total_files_extracted,
+        files_skipped: total_files_skipped,
+        dirs_created: total_dirs_created,
+        total_bytes_written,
+        elapsed_ms,
+    })
+}
 
-            // Chain codec worker threads connected by bounded, buffer-pooled RAM pipes.
-            let mut prev_reader = first_reader;
-            let mut stage_handles = Vec::with_capacity(stage_count);
+/// Phase 2 (per-block) of the 2-phase streaming API: extract a single solid block
+/// (`block_index`) from a forward-only `Read + Send` stream (no `Seek` required).
+///
+/// The caller must position `reader` at `meta.data_blocks[block_index].offset` (e.g. via an
+/// HTTP `Range` request or a BitTorrent sequential piece stream). At most `block.comp_size`
+/// compressed bytes are consumed from `reader`.
+///
+/// If no files in this block match `options.include_globs` / `options.exclude_globs`, no bytes
+/// are read from `reader` and the block's non-directory files are counted in `files_skipped`.
+pub fn extract_block_from_reader<R, F>(
+    reader: &mut R,
+    meta: &ArchiveMetadata,
+    block_index: usize,
+    registry: &CodecRegistry,
+    options: &ExtractOptions,
+    mut on_event: F,
+) -> Result<ExtractReport>
+where
+    R: Read + Send,
+    F: FnMut(ProgressEvent),
+{
+    let block = meta
+        .data_blocks
+        .get(block_index)
+        .ok_or_else(|| FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!(
+                "data block index {block_index} out of bounds (archive has {} data blocks)",
+                meta.data_blocks.len()
+            ),
+        })?;
 
-            for (idx, (spec, decoder)) in stages.into_iter().enumerate() {
-                let (mut stage_out, next_reader) = make_pipe();
-                let expected_orig = if idx + 1 == stage_count {
-                    Some(block.total_orig_size)
-                } else {
-                    None
-                };
+    let start_time = Instant::now();
+    fs::create_dir_all(&options.output_dir)?;
 
-                let mut stage_in = prev_reader;
-                let block_index = block.index;
-                let handle = scope.spawn(move || -> Result<u64> {
-                    let started = Instant::now();
-                    tracing::debug!(block = block_index, stage = idx, codec = %spec, "stage started");
-                    let res = decoder
-                        .decode(&mut stage_in, &mut stage_out, &spec.params, expected_orig)
-                        .and_then(|written| {
-                            stage_out.flush()?;
-                            Ok(written)
-                        });
-                    match &res {
-                        Ok(written) => tracing::debug!(
-                            block = block_index,
-                            stage = idx,
-                            codec = %spec,
-                            bytes_out = written,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "stage finished"
-                        ),
-                        Err(e) => tracing::debug!(
-                            block = block_index,
-                            stage = idx,
-                            codec = %spec,
-                            error = %e,
-                            "stage failed"
-                        ),
-                    }
-                    res.map_err(|e| FarcError::Stage {
-                        index: idx,
-                        codec: spec.to_string(),
-                        source: Box::new(e),
-                    })
-                });
+    if is_cancelled(&options.cancel) {
+        return Err(FarcError::Cancelled);
+    }
 
-                stage_handles.push(handle);
-                prev_reader = next_reader;
+    let hasher = meta.crc_poly.map(Crc32Hasher::from_poly);
+    let mut total_bytes_written = 0u64;
+
+    let block_files: Vec<&FileEntry> = meta
+        .files
+        .iter()
+        .filter(|f| f.data_block_index == block.index)
+        .collect();
+
+    let (files_extracted, files_skipped, dirs_created) = if block_files.is_empty() {
+        (0, 0, 0)
+    } else if !block_files
+        .iter()
+        .any(|f| should_extract_path(&f.path, options))
+    {
+        (0, block_files.iter().filter(|f| !f.is_dir).count(), 0)
+    } else if block.comp_size == 0 && block.total_orig_size == 0 {
+        let mut empty = io::empty();
+        write_solid_files(
+            &mut empty,
+            &block_files,
+            options,
+            hasher.as_ref(),
+            block.total_orig_size,
+            &mut total_bytes_written,
+            start_time,
+            &mut on_event,
+        )?
+    } else {
+        let (f_cnt, s_cnt, d_cnt, _consumed) = extract_single_block_stream(
+            reader,
+            block,
+            &block_files,
+            registry,
+            options,
+            hasher.as_ref(),
+            block.total_orig_size,
+            &mut total_bytes_written,
+            start_time,
+            &mut on_event,
+        )?;
+        (f_cnt, s_cnt, d_cnt)
+    };
+
+    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+    on_event(ProgressEvent::Completed {
+        elapsed_ms,
+        total_written: total_bytes_written,
+    });
+
+    Ok(ExtractReport {
+        files_extracted,
+        files_skipped,
+        dirs_created,
+        total_bytes_written,
+        elapsed_ms,
+    })
+}
+
+/// Phase 2 (full-archive) of the 2-phase streaming API: extract an entire FreeArc archive
+/// sequentially from a single forward-only `Read + Send` byte stream starting at archive
+/// offset `0` (no `Seek` required).
+///
+/// Combine with [`crate::open_archive_from_tail`] to decompress while downloading:
+/// 1. Fetch the trailing bytes of the archive (e.g. last 256 KiB–2 MiB via HTTP `Range` or
+///    BitTorrent last-piece priority) and call [`crate::open_archive_from_tail`].
+/// 2. Stream the archive from byte `0` through this function. Leading headers, inter-block
+///    gaps, and filtered-out blocks are skipped sequentially without seeking.
+pub fn extract_archive_from_stream<R, F>(
+    reader: &mut R,
+    meta: &ArchiveMetadata,
+    registry: &CodecRegistry,
+    options: &ExtractOptions,
+    mut on_event: F,
+) -> Result<ExtractReport>
+where
+    R: Read + Send,
+    F: FnMut(ProgressEvent),
+{
+    let start_time = Instant::now();
+    fs::create_dir_all(&options.output_dir)?;
+
+    let hasher = meta.crc_poly.map(Crc32Hasher::from_poly);
+    let mut total_files_extracted = 0usize;
+    let mut total_files_skipped = 0usize;
+    let mut total_dirs_created = 0usize;
+    let mut total_bytes_written = 0u64;
+
+    // Handle 0-byte / directory-only blocks first without advancing `stream_pos`, because FreeArc
+    // may place their nominal offset at the end of the archive (e.g. `DIR_BLOCK` offset).
+    let mut stream_blocks: Vec<&crate::format::DataBlockInfo> = Vec::new();
+    for block in &meta.data_blocks {
+        if is_cancelled(&options.cancel) {
+            return Err(FarcError::Cancelled);
+        }
+
+        let block_files: Vec<&FileEntry> = meta
+            .files
+            .iter()
+            .filter(|f| f.data_block_index == block.index)
+            .collect();
+
+        if block_files.is_empty() {
+            continue;
+        }
+
+        if block.comp_size == 0 && block.total_orig_size == 0 {
+            if !block_files
+                .iter()
+                .any(|f| should_extract_path(&f.path, options))
+            {
+                total_files_skipped += block_files.iter().filter(|f| !f.is_dir).count();
+                continue;
             }
-
-            // Consumer (current thread): writes files to disk and verifies per-file CRC-32.
-            let mut final_reader = prev_reader;
-            let write_res = write_solid_files(
-                &mut final_reader,
+            let mut empty = io::empty();
+            let (f_cnt, s_cnt, d_cnt) = write_solid_files(
+                &mut empty,
                 &block_files,
                 options,
                 hasher.as_ref(),
@@ -731,48 +1035,77 @@ where
                 &mut total_bytes_written,
                 start_time,
                 &mut on_event,
-            );
+            )?;
+            total_files_extracted += f_cnt;
+            total_files_skipped += s_cnt;
+            total_dirs_created += d_cnt;
+        } else {
+            stream_blocks.push(block);
+        }
+    }
 
-            // Drop final_reader so any upstream stage still writing gets BrokenPipe cleanly on error.
-            drop(final_reader);
+    // Process all non-empty blocks in ascending byte-offset order over the forward-only stream.
+    stream_blocks.sort_by_key(|b| b.offset);
+    let mut stream_pos: u64 = 0;
 
-            // Join everything, then report the *root cause*: the most upstream failure that is not
-            // merely a reaction to a downstream consumer closing its pipe. A dead worker in stage
-            // k makes stage k+1 and the file writer see a truncated stream; reporting their EOF
-            // instead of stage k's real error hides why extraction failed.
-            let mut upstream_errors: Vec<FarcError> = Vec::new();
-            match producer_handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => upstream_errors.push(e),
-                Err(_) => upstream_errors.push(FarcError::CorruptedBlock {
-                    offset: block.offset,
-                    reason: "archive reader thread panicked".to_string(),
-                }),
-            }
-            for (idx, handle) in stage_handles.into_iter().enumerate() {
-                match handle.join() {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => upstream_errors.push(e),
-                    Err(_) => upstream_errors.push(FarcError::Stage {
-                        index: idx,
-                        codec: block
-                            .compressor
-                            .decompression_order()
-                            .nth(idx)
-                            .map(ToString::to_string)
-                            .unwrap_or_default(),
-                        source: Box::new(FarcError::CorruptedBlock {
-                            offset: block.offset,
-                            reason: "codec stage thread panicked".to_string(),
-                        }),
-                    }),
-                }
-            }
+    for block in stream_blocks {
+        if is_cancelled(&options.cancel) {
+            return Err(FarcError::Cancelled);
+        }
 
-            select_root_cause(upstream_errors, write_res)
-        });
+        if block.offset < stream_pos {
+            return Err(FarcError::CorruptedBlock {
+                offset: block.offset,
+                reason: format!(
+                    "overlapping data block #{} (offset {:#x} < current stream position {:#x})",
+                    block.index, block.offset, stream_pos
+                ),
+            });
+        }
 
-        let (f_cnt, s_cnt, d_cnt) = block_result?;
+        // Skip leading archive header / SFX stub / inter-block gap.
+        let gap = block.offset - stream_pos;
+        if gap > 0 {
+            skip_exact(reader, gap, &options.cancel)?;
+            stream_pos += gap;
+        }
+
+        let block_files: Vec<&FileEntry> = meta
+            .files
+            .iter()
+            .filter(|f| f.data_block_index == block.index)
+            .collect();
+
+        if !block_files
+            .iter()
+            .any(|f| should_extract_path(&f.path, options))
+        {
+            skip_exact(reader, block.comp_size, &options.cancel)?;
+            stream_pos += block.comp_size;
+            total_files_skipped += block_files.iter().filter(|f| !f.is_dir).count();
+            continue;
+        }
+
+        let (f_cnt, s_cnt, d_cnt, consumed) = extract_single_block_stream(
+            reader,
+            block,
+            &block_files,
+            registry,
+            options,
+            hasher.as_ref(),
+            meta.total_orig_size,
+            &mut total_bytes_written,
+            start_time,
+            &mut on_event,
+        )?;
+
+        // Drain any unconsumed trailing bytes of this block so `stream_pos` stays aligned
+        // with the next solid block in the stream.
+        if consumed < block.comp_size {
+            skip_exact(reader, block.comp_size - consumed, &options.cancel)?;
+        }
+        stream_pos += block.comp_size;
+
         total_files_extracted += f_cnt;
         total_files_skipped += s_cnt;
         total_dirs_created += d_cnt;
@@ -1027,5 +1360,178 @@ mod tests {
         assert!(glob_match("**/XTOOL.EXE", "xt3/xtool.exe"));
         assert!(glob_match("file_?.bin", "file_1.bin"));
         assert!(!glob_match("file_?.bin", "file_10.bin"));
+    }
+
+    /// Forward-only reader (intentionally does NOT implement `Seek`) that yields small chunks
+    /// to simulate a network / BitTorrent streaming source.
+    struct ChunkedStreamReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl Read for ChunkedStreamReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = self.data.len().saturating_sub(self.pos);
+            if avail == 0 {
+                return Ok(0);
+            }
+            let take = avail.min(buf.len()).min(self.max_chunk);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    /// Build a 3-block synthetic archive:
+    /// - blk#0: directory-only (comp_size = 0, total_orig_size = 0)
+    /// - blk#1: `a/one.txt`
+    /// - blk#2: `b/two.txt`
+    fn build_multiblock_archive() -> Vec<u8> {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&ARC_MAGIC);
+        archive.extend_from_slice(&[0x00, 0x00, 0x06, 0x07]);
+
+        let blk1_offset = archive.len() as u64;
+        archive.extend_from_slice(FILE1);
+
+        // Inter-block padding gap (13 bytes) to verify sequential gap skipping.
+        archive.extend_from_slice(&[0x55u8; 13]);
+
+        let blk2_offset = archive.len() as u64;
+        archive.extend_from_slice(FILE2);
+
+        let dir_offset = archive.len() as u64;
+        let mut dir_buf = Vec::new();
+        write_freearc_int(&mut dir_buf, 3); // 3 solid blocks
+        write_freearc_int(&mut dir_buf, 1); // blk#0: 1 dir entry
+        write_freearc_int(&mut dir_buf, 1); // blk#1: 1 file
+        write_freearc_int(&mut dir_buf, 1); // blk#2: 1 file
+        dir_buf.extend_from_slice(b"storing\0storing\0storing\0");
+        // Relative offsets from dir_offset: blk#0 sits at dir_offset (rel = 0), just like FitGirl repacks!
+        write_freearc_int(&mut dir_buf, 0);
+        write_freearc_int(&mut dir_buf, dir_offset - blk1_offset);
+        write_freearc_int(&mut dir_buf, dir_offset - blk2_offset);
+        // Comp sizes
+        write_freearc_int(&mut dir_buf, 0);
+        write_freearc_int(&mut dir_buf, FILE1.len() as u64);
+        write_freearc_int(&mut dir_buf, FILE2.len() as u64);
+        // Dirs
+        write_freearc_int(&mut dir_buf, 3);
+        dir_buf.extend_from_slice(b"\0a\0b\0");
+        // Names
+        dir_buf.extend_from_slice(b"empty_dir\0one.txt\0two.txt\0");
+        // Dir indices
+        write_freearc_int(&mut dir_buf, 0);
+        write_freearc_int(&mut dir_buf, 1);
+        write_freearc_int(&mut dir_buf, 2);
+        // Sizes
+        write_freearc_int(&mut dir_buf, 0);
+        write_freearc_int(&mut dir_buf, FILE1.len() as u64);
+        write_freearc_int(&mut dir_buf, FILE2.len() as u64);
+        // mtimes
+        dir_buf.extend_from_slice(&0u32.to_le_bytes());
+        dir_buf.extend_from_slice(&0u32.to_le_bytes());
+        dir_buf.extend_from_slice(&0u32.to_le_bytes());
+        // is_dir flags
+        dir_buf.push(1);
+        dir_buf.push(0);
+        dir_buf.push(0);
+        // CRCs
+        dir_buf.extend_from_slice(&0u32.to_le_bytes());
+        dir_buf.extend_from_slice(&compute_crc32(FILE1).to_le_bytes());
+        dir_buf.extend_from_slice(&compute_crc32(FILE2).to_le_bytes());
+        let dir_crc = compute_crc32(&dir_buf);
+        archive.extend_from_slice(&dir_buf);
+
+        let footer_offset = archive.len() as u64;
+        let mut footer_buf = Vec::new();
+        write_freearc_int(&mut footer_buf, 1);
+        write_freearc_int(&mut footer_buf, 3);
+        footer_buf.extend_from_slice(b"storing\0");
+        write_freearc_int(&mut footer_buf, footer_offset - dir_offset);
+        write_freearc_int(&mut footer_buf, dir_buf.len() as u64);
+        write_freearc_int(&mut footer_buf, dir_buf.len() as u64);
+        footer_buf.extend_from_slice(&dir_crc.to_le_bytes());
+        footer_buf.push(0);
+        write_freearc_int(&mut footer_buf, 0);
+        let footer_crc = compute_crc32(&footer_buf);
+        archive.extend_from_slice(&footer_buf);
+
+        let mut descr = Vec::new();
+        descr.extend_from_slice(&ARC_MAGIC);
+        write_freearc_int(&mut descr, 4);
+        descr.extend_from_slice(b"storing\0");
+        write_freearc_int(&mut descr, footer_buf.len() as u64);
+        write_freearc_int(&mut descr, footer_buf.len() as u64);
+        descr.extend_from_slice(&footer_crc.to_le_bytes());
+        let descr_crc = compute_crc32(&descr);
+        descr.extend_from_slice(&descr_crc.to_le_bytes());
+        archive.extend_from_slice(&descr);
+
+        archive
+    }
+
+    #[test]
+    fn two_phase_streaming_extracts_multiblock_without_seek() {
+        let archive = build_multiblock_archive();
+        let total_size = archive.len() as u64;
+        let registry = CodecRegistry::with_builtins();
+
+        // Phase 1: parse metadata from tail slice.
+        let meta = crate::format::open_archive_from_tail(&archive, total_size, &registry).unwrap();
+        assert_eq!(meta.data_blocks.len(), 3);
+
+        // Phase 2 (full stream): extract from a non-Seek chunked stream starting at byte 0.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("farc_test_stream_full_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let opts = ExtractOptions {
+            output_dir: tmp_dir.clone(),
+            verify_crc: true,
+            ..Default::default()
+        };
+
+        let mut stream = ChunkedStreamReader {
+            data: archive.clone(),
+            pos: 0,
+            max_chunk: 7,
+        };
+        let report =
+            extract_archive_from_stream(&mut stream, &meta, &registry, &opts, |_| {}).unwrap();
+        assert_eq!(report.files_extracted, 2);
+        assert_eq!(report.files_skipped, 0);
+        assert_eq!(report.dirs_created, 1);
+        assert!(tmp_dir.join("empty_dir").is_dir());
+        assert_eq!(fs::read(tmp_dir.join("a/one.txt")).unwrap(), FILE1);
+        assert_eq!(fs::read(tmp_dir.join("b/two.txt")).unwrap(), FILE2);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Phase 2 (per-block + glob filter): skip blk#1 without reading it, extract only blk#2.
+        let tmp_dir2 =
+            std::env::temp_dir().join(format!("farc_test_stream_blk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir2);
+        let opts2 = ExtractOptions {
+            output_dir: tmp_dir2.clone(),
+            verify_crc: true,
+            include_globs: vec!["b/*".to_string()],
+            ..Default::default()
+        };
+        assert!(!block_has_selected_files(&meta, 1, &opts2));
+        assert!(block_has_selected_files(&meta, 2, &opts2));
+
+        let blk2 = &meta.data_blocks[2];
+        let mut blk2_stream = ChunkedStreamReader {
+            data: archive[blk2.offset as usize..(blk2.offset + blk2.comp_size) as usize].to_vec(),
+            pos: 0,
+            max_chunk: 5,
+        };
+        let report2 =
+            extract_block_from_reader(&mut blk2_stream, &meta, 2, &registry, &opts2, |_| {})
+                .unwrap();
+        assert_eq!(report2.files_extracted, 1);
+        assert_eq!(fs::read(tmp_dir2.join("b/two.txt")).unwrap(), FILE2);
+        assert!(!tmp_dir2.join("a/one.txt").exists());
+        let _ = fs::remove_dir_all(&tmp_dir2);
     }
 }

@@ -160,7 +160,8 @@ fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
             | FarcError::CorruptedBlock { .. }
             | FarcError::InvalidSignature
             | FarcError::FooterNotFound
-            | FarcError::UnexpectedEof(_) => ExitCode::from(3),
+            | FarcError::UnexpectedEof(_)
+            | FarcError::NeedMoreTailBytes { .. } => ExitCode::from(3),
             FarcError::UnsupportedCodec(_) | FarcError::InvalidMethodChain { .. } => {
                 ExitCode::from(4)
             }

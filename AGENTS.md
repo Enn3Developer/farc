@@ -159,6 +159,67 @@ fn unpack(archive_path: &str, out_dir: &str) -> farc_core::Result<()> {
 }
 ```
 
+### 2-Phase Streaming API (Unpack While Downloading)
+
+FreeArc stores its footer and directory blocks at the **end** of each `.arc` / `.bin` file, while all native codecs (`lolz`, `srep`, `xtool`/`preflate`, `xt09`, `rz`, `lzma`, `zstd`) decode forward-only. `farc-core` exposes a 2-phase streaming API so Rust/Tauri launchers can decompress in real time while downloading (Steam-style) over **HTTP `Range`** or **BitTorrent** (e.g. `librqbit` with last-piece priority + sequential download), without requiring `Seek` on the download stream or storing the compressed `.bin` on disk:
+
+1. **Phase 1 — Parse index from tail bytes**: `open_archive_from_tail(tail, archive_size, &registry)` (or `open_archive_from_tail_with_options`). Fetch the last ~256 KiB–2 MiB of the archive first. If the `FOOTER_BLOCK` or a `DIR_BLOCK` starts earlier than `tail`, it returns `Err(FarcError::NeedMoreTailBytes { required_offset, tail_start })` so you can fetch `required_offset..EOF` in a single retry.
+2. **Phase 2 — Stream solid blocks without `Seek`**:
+   - **Full archive from byte `0`**: `extract_archive_from_stream(&mut stream, &meta, &registry, &opts, on_event)` — accepts any `R: Read + Send` (e.g. a blocking channel/ring-buffer fed by `reqwest` or `librqbit`). Leading headers, inter-block gaps, 0-byte directory blocks, and glob-filtered blocks are handled automatically without seeking.
+   - **Per-block selective streaming**: check `block_has_selected_files(&meta, idx, &opts)`, then fetch only the byte range `block.offset .. block.offset + block.comp_size` and pass a forward-only `R: Read + Send` to `extract_block_from_reader(&mut block_stream, &meta, idx, &registry, &opts, on_event)`.
+
+```rust
+use std::io::Read;
+use std::path::PathBuf;
+use farc_core::{
+    CodecRegistry, ExtractOptions, FarcError, ProgressEvent,
+    extract_archive_from_stream, open_archive_from_tail,
+};
+
+/// Example: unpack an archive while downloading over HTTP Range or BitTorrent.
+fn stream_unpack<F, R>(
+    total_size: u64,
+    mut fetch_tail_from: F,
+    mut body_stream: R,
+    out_dir: &str,
+) -> farc_core::Result<()>
+where
+    F: FnMut(u64) -> farc_core::Result<Vec<u8>>, // returns bytes [offset..total_size]
+    R: Read + Send,                               // forward-only stream from byte 0 (no Seek!)
+{
+    let registry = CodecRegistry::with_builtins();
+
+    // Phase 1: fetch trailing 512 KiB and parse metadata (retry once if DIR_BLOCK starts earlier)
+    let initial_start = total_size.saturating_sub(512 * 1024);
+    let tail = fetch_tail_from(initial_start)?;
+    let meta = match open_archive_from_tail(&tail, total_size, &registry) {
+        Ok(m) => m,
+        Err(FarcError::NeedMoreTailBytes { required_offset, .. }) => {
+            let full_tail = fetch_tail_from(required_offset)?;
+            open_archive_from_tail(&full_tail, total_size, &registry)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Phase 2: stream from byte 0 while downloading; `body_stream.read()` applies backpressure
+    let opts = ExtractOptions {
+        output_dir: PathBuf::from(out_dir),
+        verify_crc: true,
+        ..Default::default()
+    };
+    extract_archive_from_stream(&mut body_stream, &meta, &registry, &opts, |ev| {
+        if let ProgressEvent::Progress { bytes_written, total_bytes, throughput_mb_s, .. } = ev {
+            eprintln!("streamed={bytes_written}/{total_bytes:?} ({throughput_mb_s:.1} MiB/s)");
+        }
+    })?;
+    Ok(())
+}
+```
+
+> **Launcher integration notes**:
+> - **RAM lifetime on slow links**: large `magic2+srep+xt3azp` solid blocks hold ~11–12 GiB RSS (or less with `SrepCodec::with_ram_limit_mb(Some(1024))` + `FARC_LOLZ_THREADS=4`) for the entire duration of the solid block download. Consider gating stream-unpacking behind a RAM/bandwidth heuristic or user toggle.
+> - **Pause / resume**: decompression cannot resume mid-way through a solid block if prior compressed bytes were discarded; either restart from the interrupted solid block's `offset` or keep the current block on disk until `ProgressEvent::Completed` (with `verify_crc: true`).
+
 ### Registering External `arc.ini` / CLS Plugins (`farc-cls`)
 
 ```rust
@@ -193,7 +254,10 @@ fn register_plugins(
 ### Key Public Types (`farc-core`)
 
 - `open_archive` / `open_archive_with_options` → `Result<ArchiveMetadata>`
-- `extract_archive` → `Result<ExtractReport>`
+- `open_archive_from_tail` / `open_archive_from_tail_with_options` → `Result<ArchiveMetadata>` (Phase 1 streaming; returns `FarcError::NeedMoreTailBytes { required_offset, tail_start }` if tail is too short)
+- `extract_archive` → `Result<ExtractReport>` (`Read + Seek + Send`)
+- `extract_archive_from_stream` / `extract_block_from_reader` → `Result<ExtractReport>` (Phase 2 streaming, `Read + Send`, no `Seek`)
+- `block_has_selected_files` → `bool` (pre-filter solid blocks before downloading)
 - `CodecRegistry::with_builtins()` / `register()` / `register_alias()`
 - `CodecDecoder` trait — implement to plug in custom streaming codecs (`decode(&self, input: &mut dyn Read, output: &mut dyn Write, params: &[String], orig_size: Option<u64>) -> Result<u64>`).
 - `FarcError` — call `.root_cause()` to unwrap `FarcError::Stage` layers when mapping errors to exit codes.

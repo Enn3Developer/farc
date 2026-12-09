@@ -556,6 +556,128 @@ pub fn open_archive_with_options<R: Read + Seek>(
     })
 }
 
+/// Virtual `Read + Seek` view over only the trailing bytes `[tail_start .. archive_size]`
+/// of a FreeArc archive. Any seek/read before `tail_start` records the required offset so
+/// callers can fetch the exact missing range in a single retry.
+struct TailSliceReader<'a> {
+    tail: &'a [u8],
+    archive_size: u64,
+    tail_start: u64,
+    pos: u64,
+    missing_offset: Option<u64>,
+}
+
+impl<'a> TailSliceReader<'a> {
+    fn new(tail: &'a [u8], archive_size: u64) -> Result<Self> {
+        let tail_len = tail.len() as u64;
+        if tail_len > archive_size {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: format!(
+                    "tail slice ({tail_len} bytes) exceeds archive_size ({archive_size} bytes)"
+                ),
+            });
+        }
+        Ok(Self {
+            tail,
+            archive_size,
+            tail_start: archive_size - tail_len,
+            pos: archive_size - tail_len,
+            missing_offset: None,
+        })
+    }
+}
+
+impl Read for TailSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.archive_size {
+            return Ok(0);
+        }
+        if self.pos < self.tail_start {
+            self.missing_offset = Some(self.pos);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "tail slice does not cover requested offset",
+            ));
+        }
+        let local_pos = (self.pos - self.tail_start) as usize;
+        let avail = self.tail.len().saturating_sub(local_pos);
+        let take = avail.min(buf.len());
+        buf[..take].copy_from_slice(&self.tail[local_pos..local_pos + take]);
+        self.pos += take as u64;
+        Ok(take)
+    }
+}
+
+impl Seek for TailSliceReader<'_> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(delta) => self.archive_size as i128 + delta as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let target = target as u64;
+        if target < self.tail_start {
+            self.missing_offset = Some(target);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "tail slice does not cover requested offset",
+            ));
+        }
+        self.pos = target;
+        Ok(self.pos)
+    }
+}
+
+/// Phase 1 of the 2-phase streaming API: open and parse a FreeArc archive using only its
+/// trailing bytes (`[archive_size - tail.len() .. archive_size]`), with default [`OpenOptions`].
+///
+/// Designed for download-while-unpacking launchers (HTTP `Range` or BitTorrent last-piece
+/// priority): fetch the last ~256 KiB–2 MiB of the archive first, call this function, and if a
+/// `FOOTER_BLOCK` or `DIR_BLOCK` starts earlier than `tail`, retry once after fetching from
+/// [`FarcError::NeedMoreTailBytes::required_offset`] to EOF.
+pub fn open_archive_from_tail(
+    tail: &[u8],
+    archive_size: u64,
+    registry: &CodecRegistry,
+) -> Result<ArchiveMetadata> {
+    open_archive_from_tail_with_options(tail, archive_size, registry, OpenOptions::default())
+}
+
+/// Phase 1 of the 2-phase streaming API with explicit [`OpenOptions`].
+///
+/// See [`open_archive_from_tail`] for usage details.
+pub fn open_archive_from_tail_with_options(
+    tail: &[u8],
+    archive_size: u64,
+    registry: &CodecRegistry,
+    options: OpenOptions,
+) -> Result<ArchiveMetadata> {
+    if archive_size < 16 {
+        return Err(FarcError::InvalidSignature);
+    }
+    let mut reader = TailSliceReader::new(tail, archive_size)?;
+    let tail_start = reader.tail_start;
+    match open_archive_with_options(&mut reader, registry, options) {
+        Ok(meta) => Ok(meta),
+        Err(err) => {
+            if let Some(required_offset) = reader.missing_offset {
+                return Err(FarcError::NeedMoreTailBytes {
+                    required_offset,
+                    tail_start,
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -662,6 +784,92 @@ mod tests {
         assert!(matches!(
             open_archive(&mut cursor, &registry),
             Err(FarcError::FooterNotFound)
+        ));
+    }
+
+    #[test]
+    fn opens_archive_from_tail_with_need_more_bytes_retry() {
+        // Build a synthetic archive with a large 8 KiB data payload so the footer + dir block
+        // live strictly in the trailing bytes of the file.
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&ARC_MAGIC);
+        archive.extend_from_slice(&[0x00, 0x00, 0x06, 0x07]);
+
+        let data_offset = archive.len() as u64;
+        let payload = vec![0xABu8; 8192];
+        archive.extend_from_slice(&payload);
+
+        let dir_offset = archive.len() as u64;
+        let mut dir_buf = Vec::new();
+        write_freearc_int(&mut dir_buf, 1);
+        write_freearc_int(&mut dir_buf, 1);
+        dir_buf.extend_from_slice(b"storing\0");
+        write_freearc_int(&mut dir_buf, dir_offset - data_offset);
+        write_freearc_int(&mut dir_buf, payload.len() as u64);
+        write_freearc_int(&mut dir_buf, 1);
+        dir_buf.extend_from_slice(b"stream\0");
+        dir_buf.extend_from_slice(b"blob.bin\0");
+        write_freearc_int(&mut dir_buf, 0);
+        write_freearc_int(&mut dir_buf, payload.len() as u64);
+        dir_buf.extend_from_slice(&0u32.to_le_bytes());
+        dir_buf.push(0);
+        dir_buf.extend_from_slice(&compute_crc32(&payload).to_le_bytes());
+        let dir_crc = compute_crc32(&dir_buf);
+        archive.extend_from_slice(&dir_buf);
+
+        let footer_offset = archive.len() as u64;
+        let mut footer_buf = Vec::new();
+        write_freearc_int(&mut footer_buf, 1);
+        write_freearc_int(&mut footer_buf, 3);
+        footer_buf.extend_from_slice(b"storing\0");
+        write_freearc_int(&mut footer_buf, footer_offset - dir_offset);
+        write_freearc_int(&mut footer_buf, dir_buf.len() as u64);
+        write_freearc_int(&mut footer_buf, dir_buf.len() as u64);
+        footer_buf.extend_from_slice(&dir_crc.to_le_bytes());
+        footer_buf.push(0);
+        write_freearc_int(&mut footer_buf, 0);
+        let footer_crc = compute_crc32(&footer_buf);
+        archive.extend_from_slice(&footer_buf);
+
+        let mut descr = Vec::new();
+        descr.extend_from_slice(&ARC_MAGIC);
+        write_freearc_int(&mut descr, 4);
+        descr.extend_from_slice(b"storing\0");
+        write_freearc_int(&mut descr, footer_buf.len() as u64);
+        write_freearc_int(&mut descr, footer_buf.len() as u64);
+        descr.extend_from_slice(&footer_crc.to_le_bytes());
+        let descr_crc = compute_crc32(&descr);
+        descr.extend_from_slice(&descr_crc.to_le_bytes());
+        archive.extend_from_slice(&descr);
+
+        let total_size = archive.len() as u64;
+        let registry = CodecRegistry::with_builtins();
+
+        // 1. Tail shorter than MAX_FOOTER_DESCRIPTOR_SIZE asks for exact required_offset.
+        let tiny_tail = &archive[archive.len() - 64..];
+        let err = open_archive_from_tail(tiny_tail, total_size, &registry).unwrap_err();
+        let required_offset = match err {
+            FarcError::NeedMoreTailBytes { required_offset, tail_start } => {
+                assert_eq!(tail_start, total_size - 64);
+                assert!(required_offset < tail_start);
+                required_offset
+            }
+            other => panic!("expected NeedMoreTailBytes, got {other:?}"),
+        };
+
+        // 2. Retrying with bytes from `required_offset..EOF` succeeds without reading the 8 KiB payload.
+        let tail = &archive[required_offset as usize..];
+        let meta = open_archive_from_tail(tail, total_size, &registry).unwrap();
+        assert_eq!(meta.archive_size, total_size);
+        assert_eq!(meta.total_files, 1);
+        assert_eq!(meta.files[0].path, "stream/blob.bin");
+        assert_eq!(meta.data_blocks[0].offset, data_offset);
+        assert_eq!(meta.data_blocks[0].comp_size, payload.len() as u64);
+
+        // 3. Passing a tail larger than archive_size is rejected cleanly.
+        assert!(matches!(
+            open_archive_from_tail(&archive, total_size - 1, &registry),
+            Err(FarcError::CorruptedBlock { .. })
         ));
     }
 }

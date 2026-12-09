@@ -17,7 +17,11 @@ pub use error::{FarcError, Result};
 pub use events::ProgressEvent;
 pub use format::{
     ARC_MAGIC, ArchiveMetadata, BlockDescriptor, BlockType, DataBlockInfo, FileEntry, MemoryBuffer,
-    OpenOptions, compute_crc32, find_footer_descriptor, open_archive, open_archive_with_options,
+    OpenOptions, compute_crc32, find_footer_descriptor, open_archive, open_archive_from_tail,
+    open_archive_from_tail_with_options, open_archive_with_options,
 };
 pub use method::{CodecSpec, MethodChain};
-pub use pipeline::{ExtractOptions, ExtractReport, extract_archive};
+pub use pipeline::{
+    ExtractOptions, ExtractReport, block_has_selected_files, extract_archive,
+    extract_archive_from_stream, extract_block_from_reader,
+};
