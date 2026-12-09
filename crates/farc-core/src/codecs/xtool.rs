@@ -453,7 +453,7 @@ impl XToolState {
         queue: &JobQueue,
     ) -> Result<u64> {
         /// Upper bound of chunk data (blocks + raw gaps) buffered ahead of the writer.
-        const MAX_INFLIGHT_BYTES: usize = 6 << 30;
+        const MAX_INFLIGHT_BYTES: usize = 512 << 20;
 
         let mut written = 0u64;
         let mut pending: std::collections::VecDeque<Arc<Chunk>> = Default::default();
@@ -473,7 +473,9 @@ impl XToolState {
             Self::load_resources(reader)?;
             stream_count = read_i32_le(reader)?;
 
-            while inflight > MAX_INFLIGHT_BYTES {
+            while inflight > MAX_INFLIGHT_BYTES
+                || pending.front().is_some_and(|c| c.is_ready())
+            {
                 let Some(front) = pending.pop_front() else { break };
                 inflight -= front.buffered_bytes();
                 written += self.write_chunk(&front, output)?;
@@ -589,6 +591,14 @@ impl Chunk {
     fn store_result(&self, idx: usize, res: Result<Vec<u8>>) {
         self.results.lock().unwrap()[idx] = Some(res);
         self.ready.notify_all();
+    }
+
+    /// `true` once every stream in this chunk has finished restoring.
+    fn is_ready(&self) -> bool {
+        let g = self.results.lock().unwrap();
+        g.iter().enumerate().all(|(i, r)| {
+            (self.entries[i].header.kind & DUPLICATED_STREAM) != 0 || r.is_some()
+        })
     }
 
     /// Block until stream `idx` is restored and take its bytes.

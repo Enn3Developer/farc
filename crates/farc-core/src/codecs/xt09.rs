@@ -27,7 +27,7 @@ use crate::error::{FarcError, Result};
 
 const CODEC_REFLATE: u8 = 1;
 /// Upper bound for chunk data read ahead of the writer.
-const MAX_INFLIGHT_BYTES: usize = 1 << 30;
+const MAX_INFLIGHT_BYTES: usize = 256 << 20;
 
 fn rd<const N: usize>(r: &mut dyn Read) -> Result<[u8; N]> {
     let mut b = [0u8; N];

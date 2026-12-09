@@ -75,19 +75,6 @@ fn prefix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -
     common(d, s1, s2, 3, max_len)
 }
 
-/// `prefix_compare` after its first test (`d[s1 + best_len] == d[s2 + best_len]`) passed.
-#[inline(always)]
-fn prefix_compare_tail(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -> u32 {
-    let b = best_len as usize;
-    if b >= 3 && load32(d, s1 + b - 3) != load32(d, s2 + b - 3) {
-        return 0;
-    }
-    if d[s1] != d[s2] || d[s1 + 1] != d[s2 + 1] || d[s1 + 2] != d[s2 + 2] {
-        return 0;
-    }
-    common(d, s1, s2, 3, max_len)
-}
-
 /// `suffixCompare` (with `max_len >= 1`).
 #[inline(always)]
 fn suffix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -> u32 {
@@ -100,10 +87,49 @@ fn suffix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -
 }
 
 /// `PreflateHashChainExt`.
+struct FlatBucket {
+    pos: Vec<u16>,
+    head8: Vec<u64>,
+}
+
+impl FlatBucket {
+    fn with_capacity(cap: usize) -> Self {
+        Self { pos: Vec::with_capacity(cap), head8: Vec::with_capacity(cap) }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.pos.clear();
+        self.head8.clear();
+    }
+    #[inline]
+    fn push(&mut self, p: u16, h8: u64) {
+        self.pos.push(p);
+        self.head8.push(h8);
+    }
+}
+
+#[inline(always)]
+fn load64_safe(d: &[u8], i: usize) -> u64 {
+    if i + 8 <= d.len() {
+        u64::from_le_bytes(d[i..i + 8].try_into().unwrap())
+    } else {
+        let mut b = [0u8; 8];
+        let n = d.len().saturating_sub(i).min(8);
+        b[..n].copy_from_slice(&d[i..i + n]);
+        u64::from_le_bytes(b)
+    }
+}
+
 struct HashChain {
     head: Box<[u16; TABLE]>,
     chain_depth: Box<[u32; TABLE]>,
     prev: Box<[u16; TABLE]>,
+    /// 0 = not promoted; `id > 0` => `buckets[id - 1]` holds contiguous `(pos, head8)` arrays
+    /// for this hash bucket (zero pointer-chasing + SIMD-vectorized up-to-8-byte prefilter).
+    bucket_id: Box<[u16; TABLE]>,
+    buckets: Vec<FlatBucket>,
+    active_buckets: usize,
+    promoted_hashes: Vec<u16>,
     hash_shift: u32,
     running_hash: u16,
     hash_mask: u16,
@@ -137,19 +163,27 @@ impl HashIter {
 impl HashChain {
     fn new(data: &[u8], mem_level: u32, recycled: Option<Self>) -> Self {
         let hash_bits = mem_level + 7;
-        let (head, chain_depth, prev) = match recycled {
+        let (head, chain_depth, prev, bucket_id, buckets, promoted_hashes) = match recycled {
             Some(mut r) => {
                 r.head.fill(0);
                 r.chain_depth.fill(0);
                 r.prev.fill(0);
-                (r.head, r.chain_depth, r.prev)
+                for &ph in &r.promoted_hashes {
+                    r.bucket_id[ph as usize] = 0;
+                }
+                r.promoted_hashes.clear();
+                (r.head, r.chain_depth, r.prev, r.bucket_id, r.buckets, r.promoted_hashes)
             }
-            None => (zeroed(), zeroed(), zeroed()),
+            None => (zeroed(), zeroed(), zeroed(), zeroed(), Vec::new(), Vec::new()),
         };
         let mut h = Self {
             head,
             chain_depth,
             prev,
+            bucket_id,
+            buckets,
+            active_buckets: 0,
+            promoted_hashes,
             hash_shift: hash_bits.div_ceil(MIN_MATCH),
             running_hash: 0,
             hash_mask: (1u32.wrapping_shl(hash_bits)).wrapping_sub(1) as u16,
@@ -197,7 +231,40 @@ impl HashChain {
             self.prev[i - RESHIFT_DELTA as usize] = self.prev[i].max(delta) - delta;
         }
         self.chain_depth.copy_within(8 + RESHIFT_DELTA as usize..TABLE, 8);
+        for &ph in &self.promoted_hashes {
+            self.bucket_id[ph as usize] = 0;
+        }
+        self.promoted_hashes.clear();
+        self.active_buckets = 0;
         self.total_shift = self.total_shift.wrapping_add(RESHIFT_DELTA);
+    }
+
+    fn promote_bucket(&mut self, h: usize, data: &[u8]) {
+        if self.bucket_id[h] != 0 || self.active_buckets >= 65534 {
+            return;
+        }
+        let mut cur = self.head[h];
+        if cur == 0 {
+            return;
+        }
+        let slot = self.active_buckets;
+        if slot == self.buckets.len() {
+            self.buckets.push(FlatBucket::with_capacity(64));
+        }
+        let b = &mut self.buckets[slot];
+        b.clear();
+        let shift = self.total_shift;
+        while cur != 0 {
+            let abs_pos = (cur as u32).wrapping_add(shift) as usize;
+            let h8 = if abs_pos < data.len() { load64_safe(data, abs_pos) } else { 0 };
+            b.push(cur, h8);
+            cur = self.prev[cur as usize];
+        }
+        b.pos.reverse();
+        b.head8.reverse();
+        self.active_buckets = slot + 1;
+        self.bucket_id[h] = self.active_buckets as u16;
+        self.promoted_hashes.push(h as u16);
     }
 
     fn update_hash(&mut self, data: &[u8], l: u32) {
@@ -228,6 +295,11 @@ impl HashChain {
             self.chain_depth[p] = self.chain_depth[hd as usize].wrapping_add(1);
             self.prev[p] = hd;
             self.head[h] = p as u16;
+            let bid = self.bucket_id[h];
+            if bid != 0 {
+                let abs_pos = (pos + i - 2) as usize;
+                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, abs_pos));
+            }
         }
         self.pos = pos + l;
     }
@@ -246,6 +318,10 @@ impl HashChain {
             self.chain_depth[p] = self.chain_depth[hd as usize].wrapping_add(1);
             self.prev[p] = hd;
             self.head[h] = p as u16;
+            let bid = self.bucket_id[h];
+            if bid != 0 {
+                self.buckets[(bid - 1) as usize].push(p as u16, load64_safe(data, pos as usize));
+            }
             for i in 1..l {
                 self.chain_depth[ix((pos + i).wrapping_sub(self.total_shift))] = 0xffff_8000;
             }
@@ -267,12 +343,29 @@ struct SeqEntry {
 }
 
 /// `PreflateSeqChain`: chains of byte runs, used instead of the hash chain inside runs.
+#[derive(Default)]
+struct FlatSeq {
+    pos: Vec<u16>,
+    len: Vec<u16>,
+    suf8: Vec<u64>,
+    built: bool,
+}
+
+impl FlatSeq {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.built = false;
+    }
+}
+
 struct SeqChain {
     prev: Box<[SeqEntry; TABLE]>,
     total_shift: u32,
     cur_pos: u32,
     heads: [u16; 256],
     input_pos: usize,
+    /// Per-byte lazy flat run lists (rebuilt at most once per reshift; immutable in between).
+    flat: Box<[FlatSeq; 256]>,
 }
 
 struct SeqIter {
@@ -303,19 +396,29 @@ impl SeqIter {
 
 impl SeqChain {
     fn new(data: &[u8], recycled: Option<Self>) -> Self {
-        let prev = match recycled {
+        let (prev, mut flat) = match recycled {
             Some(mut r) => {
                 r.prev.fill(SeqEntry::default());
-                r.prev
+                for f in r.flat.iter_mut() {
+                    f.invalidate();
+                }
+                (r.prev, r.flat)
             }
-            None => zeroed(),
+            None => (
+                zeroed(),
+                (0..256).map(|_| FlatSeq::default()).collect::<Vec<_>>().into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!()),
+            ),
         };
+        for f in flat.iter_mut() {
+            f.invalidate();
+        }
         let mut s = Self {
             prev,
             total_shift: (-8i32) as u32,
             cur_pos: 0,
             heads: [0; 256],
             input_pos: 0,
+            flat,
         };
         s.build(data, 8, ((TABLE - 8) as u32).min(data.len() as u32));
         s
@@ -374,6 +477,39 @@ impl SeqChain {
         self.total_shift = self.total_shift.wrapping_add(RESHIFT_DELTA);
         let left = (data.len() - self.input_pos) as u32;
         self.build(data, (8 + remaining) as u32, (delta as u32).min(left));
+        for f in self.flat.iter_mut() {
+            f.invalidate();
+        }
+    }
+
+    fn ensure_flat(&mut self, c: u8, data: &[u8]) {
+        let f = &mut self.flat[c as usize];
+        if f.built {
+            return;
+        }
+        f.pos.clear();
+        f.len.clear();
+        f.suf8.clear();
+        let mut cur = self.heads[c as usize] as u32;
+        let shift = self.total_shift;
+        while cur >= 8 {
+            let entry = self.prev[ix(cur)];
+            let run_len = entry.length;
+            let abs_end = cur.wrapping_add(shift).wrapping_add(run_len as u32) as usize;
+            let s8 = if abs_end < data.len() { load64_safe(data, abs_end) } else { 0 };
+            f.pos.push(cur as u16);
+            f.len.push(run_len);
+            f.suf8.push(s8);
+            let step = entry.dist_to_next as u32;
+            if step == 0 || step > cur.wrapping_sub(8) {
+                break;
+            }
+            cur = cur.wrapping_sub(step);
+        }
+        f.pos.reverse();
+        f.len.reverse();
+        f.suf8.reverse();
+        f.built = true;
     }
 
     fn build(&mut self, data: &[u8], off0: u32, size: u32) {
@@ -579,38 +715,232 @@ impl<'a> TokenPredictor<'a> {
     }
 
     /// zlib's `longest_match` emulation.
-    fn find_match(&self, hash_head: u32, prev_len: u32, offset: u32, max_depth: u32) -> Token {
+    fn find_match(&mut self, hash: u32, hash_head: u32, prev_len: u32, offset: u32, max_depth: u32) -> Token {
         let Some(h) = self.create_match_helper(prev_len, self.cur_pos() + offset, max_depth) else {
             return Token::NONE;
         };
         let ref_pos = h.start_pos.wrapping_sub(self.hash.total_shift);
+        let h_idx = (hash & self.hash.hash_mask as u32) as usize;
+        let bid = self.hash.bucket_id[h_idx];
+
+        let input = h.start_pos as usize;
+        let (max_len, nice_len, max_dist) = (h.max_len, h.nice_len, h.max_dist_hop1_plus);
+        let d = &self.data[..input + max_len as usize];
+        let mut best_len = prev_len;
+        let mut best_dist = 0u32;
+
+        if bid != 0 {
+            let bucket = &self.hash.buckets[(bid - 1) as usize];
+            let pos_all = bucket.pos.as_slice();
+            let h8_all = bucket.head8.as_slice();
+            let len = pos_all.len();
+            if len == 0 {
+                return Token::NONE;
+            }
+            let p0 = pos_all[len - 1] as u32;
+            let dist0 = ref_pos.wrapping_sub(p0);
+            if dist0 > h.max_dist_hop0 {
+                return Token::NONE;
+            }
+            let max_c = h.max_chain as usize;
+            let base = input.wrapping_sub(ref_pos as usize);
+            let target_h8 = load64_safe(d, input);
+            let mut need = (best_len + 1).max(MIN_MATCH);
+            let mut mask8 = if need >= 8 { u64::MAX } else { (1u64 << (need * 8)) - 1 };
+
+            // Handle hop0 first (it may have max_dist_hop0 == max_dist + 1).
+            if ((h8_all[len - 1] ^ target_h8) & mask8) == 0 {
+                let m = input - dist0 as usize;
+                let ok = if best_len < 8 {
+                    true
+                } else {
+                    let off = (best_len - 3) as usize;
+                    load32(d, m + off) == load32(d, input + off)
+                };
+                if ok {
+                    let start_cmp = need.min(8);
+                    let ml = common(d, m, input, start_cmp, max_len);
+                    if ml > best_len {
+                        best_len = ml;
+                        best_dist = dist0;
+                        if ml >= nice_len {
+                            return Token::reference(best_len, best_dist);
+                        }
+                        need = best_len + 1;
+                        mask8 = if need >= 8 { u64::MAX } else { (1u64 << (need * 8)) - 1 };
+                    }
+                }
+            }
+
+            if len == 1 || max_c <= 1 {
+                return if best_len > prev_len {
+                    Token::reference(best_len, best_dist)
+                } else {
+                    Token::NONE
+                };
+            }
+
+            // Pre-slice remaining candidates: bounded by BOTH `max_c - 1` AND `min_pos`!
+            let rest_end = len - 1;
+            let rest_start = len.saturating_sub(max_c);
+            let rest_pos = &pos_all[rest_start..rest_end];
+            let min_pos = ref_pos.saturating_sub(max_dist);
+            let cut = if rest_pos.is_empty() || (rest_pos[rest_pos.len() - 1] as u32) < min_pos {
+                rest_pos.len()
+            } else if (rest_pos[0] as u32) >= min_pos {
+                0
+            } else {
+                rest_pos.partition_point(|&p| (p as u32) < min_pos)
+            };
+            let rem_pos = &pos_all[rest_start + cut..rest_end];
+            let rem_h8 = &h8_all[rest_start + cut..rest_end];
+
+            let mut off = best_len.saturating_sub(3) as usize;
+            let mut target4 = if best_len >= 8 { load32(d, input + off) } else { 0 };
+            let mut target_masked = target_h8 & mask8;
+
+            // Tail after last 8-aligned chunk (reverse order).
+            let chunks = rem_h8.len() / 8;
+            let aligned_len = chunks * 8;
+            for i in (aligned_len..rem_h8.len()).rev() {
+                if (rem_h8[i] & mask8) == target_masked {
+                    let m = base.wrapping_add(rem_pos[i] as usize);
+                    if best_len < 8 || load32(d, m + off) == target4 {
+                        let ml = common(d, m, input, need.min(8), max_len);
+                        if ml > best_len {
+                            best_len = ml;
+                            best_dist = (input - m) as u32;
+                            if ml >= nice_len {
+                                return Token::reference(best_len, best_dist);
+                            }
+                            need = best_len + 1;
+                            mask8 = if need >= 8 { u64::MAX } else { (1u64 << (need * 8)) - 1 };
+                            target_masked = target_h8 & mask8;
+                            if best_len >= 8 {
+                                off = (best_len - 3) as usize;
+                                target4 = load32(d, input + off);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Main 8-wide vector scan (64 bytes = 1 AVX-512 register = 1 cache line) in reverse!
+            let mut c = chunks;
+            while c > 0 {
+                c -= 1;
+                let base_i = c * 8;
+                let h_blk: &[u64; 8] = rem_h8[base_i..base_i + 8].try_into().unwrap();
+                let mut any = false;
+                for &v in h_blk {
+                    any |= (v & mask8) == target_masked;
+                }
+                if any {
+                    let p_blk: &[u16; 8] = rem_pos[base_i..base_i + 8].try_into().unwrap();
+                    for j in (0..8).rev() {
+                        if (h_blk[j] & mask8) == target_masked {
+                            let m = base.wrapping_add(p_blk[j] as usize);
+                            if best_len < 8 || load32(d, m + off) == target4 {
+                                let ml = common(d, m, input, need.min(8), max_len);
+                                if ml > best_len {
+                                    best_len = ml;
+                                    best_dist = (input - m) as u32;
+                                    if ml >= nice_len {
+                                        return Token::reference(best_len, best_dist);
+                                    }
+                                    need = best_len + 1;
+                                    mask8 = if need >= 8 { u64::MAX } else { (1u64 << (need * 8)) - 1 };
+                                    target_masked = target_h8 & mask8;
+                                    if best_len >= 8 {
+                                        off = (best_len - 3) as usize;
+                                        target4 = load32(d, input + off);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return if best_len > prev_len {
+                Token::reference(best_len, best_dist)
+            } else {
+                Token::NONE
+            };
+        }
+
+        // Unpromoted bucket: walk `prev` linked list; promote if chain takes >= 16 steps.
         let mut cur = hash_head;
         let mut dist = ref_pos.wrapping_sub(cur);
-        // zlib quirk: the first chain entry may be farther away than all the following ones.
         if dist > h.max_dist_hop0 {
             return Token::NONE;
         }
         let prev: &[u16; TABLE] = &self.hash.prev;
-        let d = self.data;
-        let input = h.start_pos as usize;
-        let (max_len, nice_len, max_dist) = (h.max_len, h.nice_len, h.max_dist_hop1_plus);
         let mut chain = h.max_chain;
-        let mut best_len = prev_len;
-        let mut best_dist = 0u32;
-        // `prefix_compare`'s first test, hoisted: the byte at `best_len` of the input only
-        // changes with `best_len` (always `< max_len <= d.len() - input`).
-        let mut target = d[input + best_len as usize];
+        let mut steps = 0u32;
+
+        if best_len < 3 {
+            let target3 = if input + 4 <= d.len() {
+                Some(load32(d, input) & 0x00ff_ffff)
+            } else {
+                None
+            };
+            let (t0, t1, t2) = (d[input], d[input + 1], d[input + 2]);
+            loop {
+                steps += 1;
+                let m = input - dist as usize;
+                let hit = match target3 {
+                    Some(t3) => (load32(d, m) & 0x00ff_ffff) == t3,
+                    None => d[m] == t0 && d[m + 1] == t1 && d[m + 2] == t2,
+                };
+                if hit {
+                    let ml = common(d, m, input, 3, max_len);
+                    best_len = ml;
+                    best_dist = dist;
+                    if ml >= nice_len {
+                        if steps >= 16 {
+                            self.hash.promote_bucket(h_idx, self.data);
+                        }
+                        return Token::reference(best_len, best_dist);
+                    }
+                    cur = prev[ix(cur)] as u32;
+                    dist = ref_pos.wrapping_sub(cur);
+                    if cur == 0 || dist > max_dist || chain <= 1 {
+                        if steps >= 16 {
+                            self.hash.promote_bucket(h_idx, self.data);
+                        }
+                        return Token::reference(best_len, best_dist);
+                    }
+                    chain -= 1;
+                    break;
+                }
+                cur = prev[ix(cur)] as u32;
+                dist = ref_pos.wrapping_sub(cur);
+                if cur == 0 || dist > max_dist || chain <= 1 {
+                    if steps >= 16 {
+                        self.hash.promote_bucket(h_idx, self.data);
+                    }
+                    return Token::NONE;
+                }
+                chain -= 1;
+            }
+        }
+
+        let mut off = (best_len - 3) as usize;
+        let mut target4 = load32(d, input + off);
+        let target_head = load32(d, input);
         loop {
+            steps += 1;
             let m = input - dist as usize;
-            if d[m + best_len as usize] == target {
-                let ml = prefix_compare_tail(d, m, input, best_len, max_len);
+            if load32(d, m + off) == target4 && load32(d, m) == target_head {
+                let ml = common(d, m, input, 4, max_len);
                 if ml > best_len {
                     best_len = ml;
                     best_dist = dist;
                     if ml >= nice_len {
                         break;
                     }
-                    target = d[input + ml as usize];
+                    off = (ml - 3) as usize;
+                    target4 = load32(d, input + off);
                 }
             }
             cur = prev[ix(cur)] as u32;
@@ -620,6 +950,9 @@ impl<'a> TokenPredictor<'a> {
             }
             chain -= 1;
         }
+        if steps >= 16 {
+            self.hash.promote_bucket(h_idx, self.data);
+        }
         if best_len > prev_len {
             Token::reference(best_len, best_dist)
         } else {
@@ -627,11 +960,16 @@ impl<'a> TokenPredictor<'a> {
         }
     }
 
-    fn seq_match(&self, start_pos: u32, hash_head: u32, prev_len: u32, max_depth: u32) -> Token {
+    fn seq_match(&mut self, start_pos: u32, hash_head: u32, prev_len: u32, max_depth: u32) -> Token {
         let mut best = Token::NONE;
         let Some(h) = self.create_match_helper(prev_len, start_pos, max_depth) else {
             return best;
         };
+        let d = self.data;
+        let input = start_pos as usize;
+        let c = d[input];
+        self.seq.ensure_flat(c, d);
+
         let sp = &*self.seq.prev;
         let cd: &[u32; TABLE] = &self.hash.chain_depth;
         let hts = self.hash.total_shift;
@@ -669,62 +1007,224 @@ impl<'a> TokenPredictor<'a> {
                 }
             }
         }
-        let d = self.data;
-        let input = start_pos as usize;
+
+        let flat = &self.seq.flat[c as usize];
+        let first_p = it.ref_pos.wrapping_sub(it.cur_dist) as u16;
+        let end_idx = flat.pos.partition_point(|&p| p <= first_p);
+        if end_idx == 0 {
+            return best;
+        }
+        let ref_pos = it.ref_pos;
+        let seq_shift = self.seq.total_shift;
+        let hash_pos = self.hash.pos;
         let mut best_seq_len = cur_seq_len.min(best_len);
-        loop {
-            'body: {
-                let it_len = it.len(sp);
-                if it_len < best_seq_len {
-                    break 'body;
-                }
-                let old_best_seq_len = best_seq_len;
-                best_seq_len = cur_seq_len.min(it_len).min(h.nice_len);
-                let best_dist = it.dist().wrapping_sub(it_len).wrapping_add(best_seq_len);
-                let mut error = 0u32;
-                if best_dist > cur_max_dist {
-                    error = best_dist - cur_max_dist;
-                    if error > it_len.wrapping_sub(MIN_MATCH) {
-                        return best;
-                    }
-                }
-                let depth = rel_depth(h.start_pos.wrapping_sub(best_dist).wrapping_add(error));
-                if depth >= h.max_chain {
-                    error = error.wrapping_add(depth - h.max_chain + 1);
-                    if error > it_len.wrapping_sub(MIN_MATCH) {
-                        return best;
-                    }
-                }
-                if error != 0 {
-                    if best_seq_len > old_best_seq_len.max(MIN_MATCH - 1).wrapping_add(error) {
-                        best = Token::reference(best_seq_len - error, best_dist.wrapping_sub(error));
-                    }
-                    // The length had to be corrected down: no better match can follow.
-                    return best;
-                }
-                if best_seq_len == h.max_len {
-                    return Token::reference(best_seq_len, best_dist);
-                }
-                let m = input.wrapping_sub(best_dist as usize);
-                let ml = best_seq_len
-                    + suffix_compare(
-                        d,
-                        m.wrapping_add(best_seq_len as usize),
-                        input + best_seq_len as usize,
-                        best_len.max(best_seq_len) - best_seq_len,
-                        h.max_len - best_seq_len,
-                    );
-                if ml > best_len {
-                    best_len = ml;
-                    best = Token::reference(ml, best_dist);
-                    if best_len >= h.nice_len {
-                        return best;
-                    }
-                }
-                cur_max_dist = h.max_dist_hop1_plus;
+        let mut idx = end_idx;
+
+        // Helper closure: evaluate one run at `i` with full exactness (including error/depth).
+        // Returns `Some(final_token)` if we must return early, `None` to keep scanning.
+        let eval_one = |i: usize,
+                            cur_max_dist: &mut u32,
+                            best_seq_len: &mut u32,
+                            best_len: &mut u32,
+                            best: &mut Token|
+         -> Option<Token> {
+            let it_len = flat.len[i] as u32;
+            if it_len < *best_seq_len {
+                return None;
             }
-            if !it.next(sp) {
-                break;
+            let it_dist = ref_pos.wrapping_sub(flat.pos[i] as u32);
+            let old_best_seq_len = *best_seq_len;
+            *best_seq_len = cur_seq_len.min(it_len).min(h.nice_len);
+            let best_dist = it_dist.wrapping_sub(it_len).wrapping_add(*best_seq_len);
+            let mut error = 0u32;
+            if best_dist > *cur_max_dist {
+                error = best_dist - *cur_max_dist;
+                if error > it_len.wrapping_sub(MIN_MATCH) {
+                    return Some(*best);
+                }
+            }
+            let depth = rel_depth(h.start_pos.wrapping_sub(best_dist).wrapping_add(error));
+            if depth >= h.max_chain {
+                error = error.wrapping_add(depth - h.max_chain + 1);
+                if error > it_len.wrapping_sub(MIN_MATCH) {
+                    return Some(*best);
+                }
+            }
+            if error != 0 {
+                if *best_seq_len > old_best_seq_len.max(MIN_MATCH - 1).wrapping_add(error) {
+                    *best = Token::reference(*best_seq_len - error, best_dist.wrapping_sub(error));
+                }
+                return Some(*best);
+            }
+            if *best_seq_len == h.max_len {
+                return Some(Token::reference(*best_seq_len, best_dist));
+            }
+            let m = input.wrapping_sub(best_dist as usize);
+            let ml = *best_seq_len
+                + suffix_compare(
+                    d,
+                    m.wrapping_add(*best_seq_len as usize),
+                    input + *best_seq_len as usize,
+                    (*best_len).max(*best_seq_len) - *best_seq_len,
+                    h.max_len - *best_seq_len,
+                );
+            if ml > *best_len {
+                *best_len = ml;
+                *best = Token::reference(ml, best_dist);
+                if *best_len >= h.nice_len {
+                    return Some(*best);
+                }
+            }
+            *cur_max_dist = h.max_dist_hop1_plus;
+            None
+        };
+
+        // Evaluate the first run scalar (handles hop0 and any run starting at `hash_pos`).
+        idx -= 1;
+        if let Some(res) = eval_one(idx, &mut cur_max_dist, &mut best_seq_len, &mut best_len, &mut best) {
+            return res;
+        }
+        // Also step past any run starting at >= hash_pos (rare lazy-match edge case).
+        while idx > 0 && (flat.pos[idx - 1] as u32).wrapping_add(seq_shift) >= hash_pos {
+            idx -= 1;
+            if let Some(res) = eval_one(idx, &mut cur_max_dist, &mut best_seq_len, &mut best_len, &mut best) {
+                return res;
+            }
+        }
+        if idx == 0 {
+            return best;
+        }
+
+        // Now `cur_max_dist == h.max_dist_hop1_plus` (unless first run was skipped due to `it_len < best_seq_len`,
+        // in which case `cur_max_dist` is still valid because we only use `h.max_dist_hop1_plus` for safe_start).
+        // Find the safe prefix `safe_start..idx` where EVERY run has:
+        //   1) `ref_pos - pos[i] <= h.max_dist_hop1_plus` (so `best_dist <= cur_max_dist` always)
+        //   2) `rel_depth(run_start_abs) < h.max_chain` (so `depth < h.max_chain` always, i.e. `error == 0`!)
+        let min_safe_pos = ref_pos.saturating_sub(h.max_dist_hop1_plus);
+        let safe_slice = &flat.pos[..idx];
+        let safe_start = if cur_max_dist != h.max_dist_hop1_plus {
+            idx // keep scalar if hop0 quirk still active
+        } else {
+            safe_slice.partition_point(|&p| {
+                let pu = p as u32;
+                if pu < min_safe_pos {
+                    return true;
+                }
+                let abs_pos = pu.wrapping_add(seq_shift);
+                rel_depth(abs_pos) >= h.max_chain
+            })
+        };
+
+        // Inside `safe_start..idx`: `error == 0` is 100% guaranteed!
+        // First advance until `best_seq_len == cur_seq_len` (at most a few runs).
+        let target_len = cur_seq_len.min(h.nice_len);
+        while idx > safe_start && best_seq_len < target_len {
+            idx -= 1;
+            if let Some(res) = eval_one(idx, &mut cur_max_dist, &mut best_seq_len, &mut best_len, &mut best) {
+                return res;
+            }
+        }
+
+        // Now `best_seq_len == target_len` AND `error == 0` for all `i in safe_start..idx`!
+        // Every improving run MUST have `len[i] >= target_len` AND matching suffix bytes in `suf8[i]`!
+        if idx > safe_start && best_seq_len == target_len {
+            let need_u16 = target_len as u16;
+            let target_suf = if input + target_len as usize <= d.len() {
+                load64_safe(d, input + target_len as usize)
+            } else {
+                0
+            };
+            let mut suf_extra = best_len.saturating_sub(target_len);
+            let mut suf_need = (suf_extra + 1).min(8);
+            let mut suf_mask = if suf_need >= 8 { u64::MAX } else { (1u64 << (suf_need * 8)) - 1 };
+            let mut target_masked = target_suf & suf_mask;
+
+            let rem_pos = &flat.pos[safe_start..idx];
+            let rem_len = &flat.len[safe_start..idx];
+            let rem_suf = &flat.suf8[safe_start..idx];
+            let n = rem_len.len();
+            let chunks = n / 8;
+            let aligned = chunks * 8;
+
+            // Scalar tail after last 8-aligned chunk
+            for i in (aligned..n).rev() {
+                let it_len = rem_len[i];
+                if it_len >= need_u16 && (rem_suf[i] & suf_mask) == target_masked {
+                    let it_dist = ref_pos.wrapping_sub(rem_pos[i] as u32);
+                    let best_dist = it_dist.wrapping_sub(it_len as u32).wrapping_add(target_len);
+                    let m = input.wrapping_sub(best_dist as usize);
+                    let ml = target_len
+                        + suffix_compare(
+                            d,
+                            m.wrapping_add(target_len as usize),
+                            input + target_len as usize,
+                            suf_extra,
+                            h.max_len - target_len,
+                        );
+                    if ml > best_len {
+                        best_len = ml;
+                        best = Token::reference(ml, best_dist);
+                        if best_len >= h.nice_len {
+                            return best;
+                        }
+                        suf_extra = best_len - target_len;
+                        suf_need = (suf_extra + 1).min(8);
+                        suf_mask = if suf_need >= 8 { u64::MAX } else { (1u64 << (suf_need * 8)) - 1 };
+                        target_masked = target_suf & suf_mask;
+                    }
+                }
+            }
+
+            // 8-wide SIMD scan over `(rem_len >= need_u16) & ((rem_suf & suf_mask) == target_masked)`!
+            let mut ch = chunks;
+            while ch > 0 {
+                ch -= 1;
+                let bi = ch * 8;
+                let l_blk: &[u16; 8] = rem_len[bi..bi + 8].try_into().unwrap();
+                let s_blk: &[u64; 8] = rem_suf[bi..bi + 8].try_into().unwrap();
+                let mut any = false;
+                for k in 0..8 {
+                    any |= (l_blk[k] >= need_u16) & ((s_blk[k] & suf_mask) == target_masked);
+                }
+                if any {
+                    let p_blk: &[u16; 8] = rem_pos[bi..bi + 8].try_into().unwrap();
+                    for k in (0..8).rev() {
+                        if l_blk[k] >= need_u16 && (s_blk[k] & suf_mask) == target_masked {
+                            let it_len = l_blk[k] as u32;
+                            let it_dist = ref_pos.wrapping_sub(p_blk[k] as u32);
+                            let best_dist = it_dist.wrapping_sub(it_len).wrapping_add(target_len);
+                            let m = input.wrapping_sub(best_dist as usize);
+                            let ml = target_len
+                                + suffix_compare(
+                                    d,
+                                    m.wrapping_add(target_len as usize),
+                                    input + target_len as usize,
+                                    suf_extra,
+                                    h.max_len - target_len,
+                                );
+                            if ml > best_len {
+                                best_len = ml;
+                                best = Token::reference(ml, best_dist);
+                                if best_len >= h.nice_len {
+                                    return best;
+                                }
+                                suf_extra = best_len - target_len;
+                                suf_need = (suf_extra + 1).min(8);
+                                suf_mask = if suf_need >= 8 { u64::MAX } else { (1u64 << (suf_need * 8)) - 1 };
+                                target_masked = target_suf & suf_mask;
+                            }
+                        }
+                    }
+                }
+            }
+            idx = safe_start;
+        }
+
+        // Boundary runs `0..idx` (where distance or chain_depth may trigger early return).
+        while idx > 0 {
+            idx -= 1;
+            if let Some(res) = eval_one(idx, &mut cur_max_dist, &mut best_seq_len, &mut best_len, &mut best) {
+                return res;
             }
         }
         best
@@ -751,7 +1251,7 @@ impl<'a> TokenPredictor<'a> {
             if !self.fast && self.seq.valid(self.cur_pos()) {
                 self.seq_match(self.cur_pos(), head, self.prev_len, self.chain_limit(1))
             } else {
-                self.find_match(head, self.prev_len, 0, self.chain_limit(1))
+                self.find_match(hash, head, self.prev_len, 0, self.chain_limit(1))
             }
         };
         self.prev_len = 0;
@@ -772,7 +1272,7 @@ impl<'a> TokenPredictor<'a> {
             if !self.fast && self.seq.valid(self.cur_pos() + 1) {
                 next = self.seq_match(self.cur_pos() + 1, head_next, m.len, self.chain_limit(2));
             } else {
-                next = self.find_match(head_next, m.len, 1, self.chain_limit(2));
+                next = self.find_match(hash_next, head_next, m.len, 1, self.chain_limit(2));
                 if ((hash_next ^ hash) & self.hash.hash_mask as u32) == 0 {
                     let max_size = (self.available() - 1).min(MAX_MATCH);
                     let p = self.cur_pos() as usize;
@@ -804,8 +1304,9 @@ impl<'a> TokenPredictor<'a> {
         if self.cur_pos() == 0 || self.available() < MIN_MATCH {
             return None;
         }
-        let head = self.hash.get_head(self.calc_hash());
-        let m = self.find_match(head, 0, 0, 2 << self.params.log2_of_max_chain_depth_m1);
+        let hash = self.calc_hash();
+        let head = self.hash.get_head(hash);
+        let m = self.find_match(hash, head, 0, 0, 2 << self.params.log2_of_max_chain_depth_m1);
         self.prev_len = 0;
         self.pending = Token::NONE;
         (m.len >= MIN_MATCH).then_some(m)
