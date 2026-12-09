@@ -1003,7 +1003,17 @@ unpackcmd = cat <stdin> <stdout>
 
         let resolved = resolve_in_dir(dir.path(), "XT\\Tool.sh").unwrap();
         assert!(resolved.is_absolute());
-        assert!(resolved.ends_with("xt/tool.sh"));
+        assert!(resolved.is_file());
+        // On case-insensitive filesystems (e.g. macOS APFS), `dir.join("XT/Tool.sh").is_file()`
+        // succeeds directly and preserves the requested casing, so compare case-insensitively.
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("xt/tool.sh"),
+            "unexpected resolved path: {}",
+            resolved.display()
+        );
     }
 
     #[cfg(unix)]
