@@ -31,7 +31,15 @@ fn read_u32_le(input: &mut dyn Read) -> Result<u32> {
     Ok(u32::from_le_bytes(buf))
 }
 
+const MAX_DELTA_U32_COUNT: usize = 64 * 1024 * 1024;
+
 fn read_u32_vec(input: &mut dyn Read, count: usize) -> Result<Vec<u32>> {
+    if count > MAX_DELTA_U32_COUNT {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("delta table count {count} exceeds safety limit"),
+        });
+    }
     let mut raw = vec![0u8; count * 4];
     input.read_exact(&mut raw)?;
     Ok(raw

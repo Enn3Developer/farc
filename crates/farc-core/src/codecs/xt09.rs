@@ -36,6 +36,12 @@ fn rd<const N: usize>(r: &mut dyn Read) -> Result<[u8; N]> {
 }
 
 fn read_vec(r: &mut dyn Read, n: usize) -> Result<Vec<u8>> {
+    if n > MAX_INFLIGHT_BYTES {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xt buffer size {n} exceeds safety limit"),
+        });
+    }
     let mut v = vec![0u8; n];
     r.read_exact(&mut v)?;
     Ok(v)
@@ -58,15 +64,25 @@ struct Chunk {
 
 impl Chunk {
     fn read(r: &mut dyn Read, count: usize) -> Result<Self> {
-        let mut records = Vec::with_capacity(count);
+        if count > 16_000_000 {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: format!("xt record count {count} exceeds safety limit"),
+            });
+        }
+        let mut records = Vec::with_capacity(count.min(4096));
         let mut block = Vec::new();
         if count > 0 {
             let mut pos = 0usize;
             for _ in 0..count {
                 let [codec, level] = rd::<2>(r)?;
                 let size = u32::from_le_bytes(rd(r)?) as usize;
-                records.push(Record { codec, level, range: pos..pos + size, gap: Vec::new() });
-                pos += size;
+                let end = pos.checked_add(size).ok_or_else(|| FarcError::CorruptedBlock {
+                    offset: 0,
+                    reason: "xt record size overflow".to_string(),
+                })?;
+                records.push(Record { codec, level, range: pos..end, gap: Vec::new() });
+                pos = end;
             }
             let block_size = i64::from_le_bytes(rd(r)?);
             if block_size < 0 || block_size as usize != pos {
