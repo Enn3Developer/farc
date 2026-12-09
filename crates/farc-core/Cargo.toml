@@ -10,4 +10,5 @@ libz-sys.workspace = true
 lzma-rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 zstd.workspace = true

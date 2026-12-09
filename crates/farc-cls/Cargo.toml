@@ -7,5 +7,7 @@ license.workspace = true
 [dependencies]
 farc-core = { path = "../farc-core" }
 libloading.workspace = true
+libc = "0.2"
+tracing.workspace = true
 serde.workspace = true
 thiserror.workspace = true

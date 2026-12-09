@@ -30,4 +30,30 @@ pub enum FarcError {
 
     #[error("operation cancelled by signal")]
     Cancelled,
+
+    /// A codec stage of a solid-block pipeline failed; wraps the stage's own error.
+    #[error("stage #{index} '{codec}' failed: {source}")]
+    Stage {
+        index: usize,
+        codec: String,
+        #[source]
+        source: Box<FarcError>,
+    },
+}
+
+impl FarcError {
+    /// Innermost error, unwrapping any [`FarcError::Stage`] context layers.
+    pub fn root_cause(&self) -> &FarcError {
+        let mut cur = self;
+        while let FarcError::Stage { source, .. } = cur {
+            cur = source;
+        }
+        cur
+    }
+
+    /// `true` when this error is only a side effect of a *downstream* consumer going away
+    /// (`BrokenPipe` on an inter-stage pipe), never the root cause of a pipeline failure.
+    pub fn is_downstream_closed(&self) -> bool {
+        matches!(self.root_cause(), FarcError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    }
 }

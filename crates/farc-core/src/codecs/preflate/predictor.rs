@@ -1,0 +1,996 @@
+//! Token prediction: zlib's hash chains and match finder (plus preflate's run-length
+//! "sequence chain" shortcut), corrected by the decoded prediction stream.
+//!
+//! Positions inside the 64 Ki-entry chain tables are 16-bit and periodically "reshifted" by
+//! `0x7e00`, exactly like preflate, because the predicted matches depend on those quirks.
+
+use super::consts::{ParserConfig, MAX_MATCH, MIN_LOOKAHEAD, MIN_MATCH};
+use super::model::{Params, PredictionDecoder};
+use super::{BlockType, PreflateError, Token, TokenBlock};
+
+const TABLE: usize = 1 << 16;
+const RESHIFT_DELTA: u32 = 0x7e00;
+const TOO_FAR: u32 = 4096;
+
+
+
+fn zeroed<T: Copy + Default>() -> Box<[T; TABLE]> {
+    vec![T::default(); TABLE].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+}
+
+#[inline]
+fn ix(v: u32) -> usize {
+    (v & 0xffff) as usize
+}
+
+#[inline]
+fn load32(d: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
+}
+
+/// Number of equal leading bytes of `d[a..]` and `d[b..]` in `[from, max_len)`.
+#[inline(always)]
+fn common(d: &[u8], a: usize, b: usize, from: u32, max_len: u32) -> u32 {
+    let max = max_len as usize;
+    let (Some(x), Some(y)) = (d.get(a..a + max), d.get(b..b + max)) else {
+        // Only reachable on corrupt input: fall back to a bounded byte loop.
+        let mut len = from as usize;
+        while len < max && d.get(a + len).is_some() && d.get(a + len) == d.get(b + len) {
+            len += 1;
+        }
+        return len as u32;
+    };
+    let mut len = from as usize;
+    while len + 8 <= max {
+        let v = u64::from_le_bytes(x[len..len + 8].try_into().unwrap())
+            ^ u64::from_le_bytes(y[len..len + 8].try_into().unwrap());
+        if v != 0 {
+            return (len + (v.trailing_zeros() >> 3) as usize) as u32;
+        }
+        len += 8;
+    }
+    while len < max && x[len] == y[len] {
+        len += 1;
+    }
+    len as u32
+}
+
+/// `prefixCompare`: length of the common prefix of `d[s1..]`/`d[s2..]` (capped at `max_len`,
+/// at least 3 when the first three bytes match), or 0 when it cannot exceed `best_len`.
+#[inline(always)]
+fn prefix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -> u32 {
+    let b = best_len as usize;
+    match (d.get(s1 + b), d.get(s2 + b)) {
+        (Some(x), Some(y)) if x == y => {}
+        _ => return 0,
+    }
+    // Callers only act on results > best_len: a mismatch in the 4 bytes ending at best_len
+    // means the common prefix is shorter than that.
+    if b >= 3 && load32(d, s1 + b - 3) != load32(d, s2 + b - 3) {
+        return 0;
+    }
+    if d[s1] != d[s2] || d[s1 + 1] != d[s2 + 1] || d[s1 + 2] != d[s2 + 2] {
+        return 0;
+    }
+    common(d, s1, s2, 3, max_len)
+}
+
+/// `prefix_compare` after its first test (`d[s1 + best_len] == d[s2 + best_len]`) passed.
+#[inline(always)]
+fn prefix_compare_tail(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -> u32 {
+    let b = best_len as usize;
+    if b >= 3 && load32(d, s1 + b - 3) != load32(d, s2 + b - 3) {
+        return 0;
+    }
+    if d[s1] != d[s2] || d[s1 + 1] != d[s2 + 1] || d[s1 + 2] != d[s2 + 2] {
+        return 0;
+    }
+    common(d, s1, s2, 3, max_len)
+}
+
+/// `suffixCompare` (with `max_len >= 1`).
+#[inline(always)]
+fn suffix_compare(d: &[u8], s1: usize, s2: usize, best_len: u32, max_len: u32) -> u32 {
+    let b = best_len as usize;
+    match (d.get(s1 + b), d.get(s2 + b)) {
+        (Some(x), Some(y)) if x == y => {}
+        _ => return 0,
+    }
+    common(d, s1, s2, 0, max_len)
+}
+
+/// `PreflateHashChainExt`.
+struct HashChain {
+    head: Box<[u16; TABLE]>,
+    chain_depth: Box<[u32; TABLE]>,
+    prev: Box<[u16; TABLE]>,
+    hash_shift: u32,
+    running_hash: u16,
+    hash_mask: u16,
+    total_shift: u32,
+    pos: u32,
+}
+
+struct HashIter {
+    ref_pos: u32,
+    max_dist: u32,
+    cur_pos: u32,
+    cur_dist: u32,
+    valid: bool,
+}
+
+impl HashIter {
+    #[inline]
+    fn new(ref_pos: u32, max_dist: u32, start: u32) -> Self {
+        let cur_dist = ref_pos.wrapping_sub(start);
+        Self { ref_pos, max_dist, cur_pos: start, cur_dist, valid: cur_dist <= max_dist }
+    }
+    #[inline]
+    fn next(&mut self, prev: &[u16; TABLE]) -> bool {
+        self.cur_pos = prev[ix(self.cur_pos)] as u32;
+        self.cur_dist = self.ref_pos.wrapping_sub(self.cur_pos);
+        self.valid = self.cur_pos > 0 && self.cur_dist <= self.max_dist;
+        self.valid
+    }
+}
+
+impl HashChain {
+    fn new(data: &[u8], mem_level: u32, recycled: Option<Self>) -> Self {
+        let hash_bits = mem_level + 7;
+        let (head, chain_depth, prev) = match recycled {
+            Some(mut r) => {
+                r.head.fill(0);
+                r.chain_depth.fill(0);
+                r.prev.fill(0);
+                (r.head, r.chain_depth, r.prev)
+            }
+            None => (zeroed(), zeroed(), zeroed()),
+        };
+        let mut h = Self {
+            head,
+            chain_depth,
+            prev,
+            hash_shift: hash_bits.div_ceil(MIN_MATCH),
+            running_hash: 0,
+            hash_mask: (1u32.wrapping_shl(hash_bits)).wrapping_sub(1) as u16,
+            total_shift: (-8i32) as u32,
+            pos: 0,
+        };
+        if data.len() > 2 {
+            h.update_running_hash(data[0]);
+            h.update_running_hash(data[1]);
+        }
+        h
+    }
+
+    #[inline]
+    fn next_hash(&self, b: u8) -> u32 {
+        ((self.running_hash as u32) << self.hash_shift) ^ b as u32
+    }
+    #[inline]
+    fn next_hash2(&self, b1: u8, b2: u8) -> u32 {
+        ((((self.running_hash as u32) << self.hash_shift) ^ b1 as u32) << self.hash_shift) ^ b2 as u32
+    }
+    #[inline]
+    fn update_running_hash(&mut self, b: u8) {
+        self.running_hash = (((self.running_hash as u32) << self.hash_shift) ^ b as u32) as u16;
+    }
+    #[inline]
+    fn get_head(&self, hash: u32) -> u32 {
+        self.head[(hash & self.hash_mask as u32) as usize] as u32
+    }
+    #[inline]
+    fn iter_from_node(&self, node: u32, ref_pos: u32, max_dist: u32) -> HashIter {
+        HashIter::new(ref_pos.wrapping_sub(self.total_shift), max_dist, node)
+    }
+    #[inline]
+    fn iter_from_pos(&self, pos: u32, ref_pos: u32, max_dist: u32) -> HashIter {
+        HashIter::new(ref_pos.wrapping_sub(self.total_shift), max_dist, pos.wrapping_sub(self.total_shift))
+    }
+
+    fn reshift(&mut self) {
+        let delta = RESHIFT_DELTA as u16;
+        for h in self.head.iter_mut() {
+            *h = (*h).max(delta) - delta;
+        }
+        for i in (RESHIFT_DELTA as usize + 8)..TABLE {
+            self.prev[i - RESHIFT_DELTA as usize] = self.prev[i].max(delta) - delta;
+        }
+        self.chain_depth.copy_within(8 + RESHIFT_DELTA as usize..TABLE, 8);
+        self.total_shift = self.total_shift.wrapping_add(RESHIFT_DELTA);
+    }
+
+    fn update_hash(&mut self, data: &[u8], l: u32) {
+        let mut todo = l;
+        loop {
+            let blk = todo.min(0x180);
+            self.update_hash_block(data, blk);
+            todo -= blk;
+            if todo == 0 {
+                break;
+            }
+        }
+    }
+
+    fn update_hash_block(&mut self, data: &[u8], l: u32) {
+        let pos = self.pos;
+        if pos.wrapping_sub(self.total_shift) >= 0xfe08 {
+            self.reshift();
+        }
+        let remaining = data.len() as u32 - pos;
+        let end = (l + 2).min(remaining);
+        let mask = self.hash_mask as u32;
+        for i in 2..end {
+            self.update_running_hash(data[(pos + i) as usize]);
+            let h = (self.running_hash as u32 & mask) as usize;
+            let p = ix((pos + i - 2).wrapping_sub(self.total_shift));
+            let hd = self.head[h];
+            self.chain_depth[p] = self.chain_depth[hd as usize].wrapping_add(1);
+            self.prev[p] = hd;
+            self.head[h] = p as u16;
+        }
+        self.pos = pos + l;
+    }
+
+    fn skip_hash(&mut self, data: &[u8], l: u32) {
+        let pos = self.pos;
+        if pos.wrapping_sub(self.total_shift) >= 0xfe08 {
+            self.reshift();
+        }
+        let remaining = data.len() as u32 - pos;
+        if remaining > 2 {
+            self.update_running_hash(data[(pos + 2) as usize]);
+            let h = (self.running_hash as u32 & self.hash_mask as u32) as usize;
+            let p = ix(pos.wrapping_sub(self.total_shift));
+            let hd = self.head[h];
+            self.chain_depth[p] = self.chain_depth[hd as usize].wrapping_add(1);
+            self.prev[p] = hd;
+            self.head[h] = p as u16;
+            for i in 1..l {
+                self.chain_depth[ix((pos + i).wrapping_sub(self.total_shift))] = 0xffff_8000;
+            }
+            if remaining > l {
+                self.update_running_hash(data[(pos + l) as usize]);
+                if remaining > l + 1 {
+                    self.update_running_hash(data[(pos + l + 1) as usize]);
+                }
+            }
+        }
+        self.pos = pos + l;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SeqEntry {
+    dist_to_next: u16,
+    length: u16,
+}
+
+/// `PreflateSeqChain`: chains of byte runs, used instead of the hash chain inside runs.
+struct SeqChain {
+    prev: Box<[SeqEntry; TABLE]>,
+    total_shift: u32,
+    cur_pos: u32,
+    heads: [u16; 256],
+    input_pos: usize,
+}
+
+struct SeqIter {
+    ref_pos: u32,
+    cur_dist: u32,
+}
+
+impl SeqIter {
+    #[inline]
+    fn valid(&self) -> bool {
+        self.cur_dist <= self.ref_pos.wrapping_sub(8)
+    }
+    #[inline]
+    fn dist(&self) -> u32 {
+        self.cur_dist
+    }
+    #[inline]
+    fn len(&self, prev: &[SeqEntry; TABLE]) -> u32 {
+        prev[ix(self.ref_pos.wrapping_sub(self.cur_dist))].length as u32
+    }
+    #[inline]
+    fn next(&mut self, prev: &[SeqEntry; TABLE]) -> bool {
+        self.cur_dist =
+            self.cur_dist.wrapping_add(prev[ix(self.ref_pos.wrapping_sub(self.cur_dist))].dist_to_next as u32);
+        self.valid()
+    }
+}
+
+impl SeqChain {
+    fn new(data: &[u8], recycled: Option<Self>) -> Self {
+        let prev = match recycled {
+            Some(mut r) => {
+                r.prev.fill(SeqEntry::default());
+                r.prev
+            }
+            None => zeroed(),
+        };
+        let mut s = Self {
+            prev,
+            total_shift: (-8i32) as u32,
+            cur_pos: 0,
+            heads: [0; 256],
+            input_pos: 0,
+        };
+        s.build(data, 8, ((TABLE - 8) as u32).min(data.len() as u32));
+        s
+    }
+
+    #[inline]
+    fn valid(&self, ref_pos: u32) -> bool {
+        self.prev[ix(ref_pos.wrapping_sub(self.total_shift))].dist_to_next != 0xffff
+    }
+    #[inline]
+    fn len(&self, ref_pos: u32) -> u32 {
+        self.prev[ix(ref_pos.wrapping_sub(self.total_shift))].length as u32
+    }
+    #[inline]
+    fn iter_from_pos(&self, ref_pos: u32) -> SeqIter {
+        let r = ref_pos.wrapping_sub(self.total_shift);
+        SeqIter { ref_pos: r, cur_dist: self.prev[ix(r)].dist_to_next as u32 }
+    }
+    fn update_seq(&mut self, data: &[u8], l: u32) {
+        self.cur_pos = self.cur_pos.wrapping_add(l);
+        while self.cur_pos.wrapping_sub(self.total_shift) >= 0xfe08 {
+            self.reshift(data);
+        }
+    }
+
+    fn reshift(&mut self, data: &[u8]) {
+        let delta = RESHIFT_DELTA as usize;
+        let remaining = TABLE - (delta + 8);
+        let p = &mut self.prev;
+        if p[delta + 8].dist_to_next != 0xffff && (p[delta + 8].length as u32) < MIN_MATCH {
+            let d = p[delta + 8].dist_to_next as usize;
+            p[delta + 8].dist_to_next = 0xffff;
+            p[delta + 8].length = p[(delta + 8).wrapping_sub(d) & 0xffff].length.wrapping_sub(d as u16);
+            let mut i = 3usize;
+            while i < p[delta + 8].length as usize {
+                let e = &mut p[(delta + 8 + i - 2) & 0xffff];
+                e.dist_to_next = e.dist_to_next.wrapping_sub(d as u16);
+                i += 1;
+            }
+            let c = data[self.input_pos - remaining] as usize;
+            if self.heads[c] as usize == (delta + 8).wrapping_sub(d) {
+                self.heads[c] = self.heads[c].wrapping_add(d as u16);
+            } else {
+                for i in (p[delta + 8].length as usize)..remaining {
+                    if p[delta + 8 + i].dist_to_next as usize == i + d {
+                        p[delta + 8 + i].dist_to_next = p[delta + 8 + i].dist_to_next.wrapping_sub(d as u16);
+                        break;
+                    }
+                }
+            }
+        }
+        for h in self.heads.iter_mut() {
+            *h = (*h).max(delta as u16) - delta as u16;
+        }
+        self.prev.copy_within(delta + 8..delta + 8 + remaining, 8);
+        self.total_shift = self.total_shift.wrapping_add(RESHIFT_DELTA);
+        let left = (data.len() - self.input_pos) as u32;
+        self.build(data, (8 + remaining) as u32, (delta as u32).min(left));
+    }
+
+    fn build(&mut self, data: &[u8], off0: u32, size: u32) {
+        if size == 0 {
+            return;
+        }
+        let off0 = off0 as usize;
+        let size = size as usize;
+        let base = self.input_pos;
+        let b = |k: isize| data[(base as isize + k) as usize];
+        let prev = &mut self.prev;
+        let heads = &mut self.heads;
+        let mut cur_char = b(0);
+        let start_of_seq = SeqEntry { dist_to_next: 0xffff, length: 0 };
+        let mut start_off = off0;
+        prev[off0] = start_of_seq;
+        if off0 > 8 && cur_char == b(-1) {
+            start_off -= 1;
+            if cur_char == b(-2) {
+                start_off -= 1;
+                if cur_char == b(-3) {
+                    // Already a sequence in the previous block: just append.
+                    start_off = heads[cur_char as usize] as usize;
+                    prev[off0 - 2].dist_to_next = (off0 - start_off - 2) as u16;
+                    prev[off0 - 1].dist_to_next = (off0 - start_off - 1) as u16;
+                    prev[off0].dist_to_next = (off0 - start_off) as u16;
+                    prev[off0].length = 1;
+                } else {
+                    prev[start_off].dist_to_next =
+                        (start_off as u32).wrapping_sub(heads[cur_char as usize] as u32) as u16;
+                    prev[start_off + 1].dist_to_next = 1;
+                    prev[start_off + 2].dist_to_next = 2;
+                    prev[start_off + 2].length = 1;
+                    heads[cur_char as usize] = start_off as u16;
+                }
+            } else {
+                prev[start_off + 1].dist_to_next = 1;
+                prev[start_off + 1].length = 1;
+            }
+        }
+        let mut first = start_off & 0xffff;
+        prev[first].length = prev[first].length.wrapping_add(1);
+
+        let mut prev_char = cur_char;
+        for i in 1..size {
+            cur_char = b(i as isize);
+            if prev_char == cur_char {
+                prev[first].length = prev[first].length.wrapping_add(1);
+                if prev[first].length == 3 {
+                    prev[start_off].dist_to_next =
+                        (start_off as u32).wrapping_sub(heads[prev_char as usize] as u32) as u16;
+                    heads[prev_char as usize] = start_off as u16;
+                }
+                prev[off0 + i] = SeqEntry { dist_to_next: (off0 + i - start_off) as u16, length: 1 };
+            } else {
+                if prev[first].length >= 2 {
+                    if prev[first].length >= 3 {
+                        prev[off0 + i - 2].dist_to_next = 0xffff;
+                    }
+                    prev[off0 + i - 1].dist_to_next = 0xffff;
+                }
+                prev[off0 + i] = start_of_seq;
+                start_off = off0 + i;
+                first = start_off;
+                prev[first].length = prev[first].length.wrapping_add(1);
+            }
+            prev_char = cur_char;
+        }
+        if prev[first].length >= 2 {
+            if prev[first].length >= 3 {
+                prev[off0 + size - 2].dist_to_next = 0xffff;
+            }
+            prev[off0 + size - 1].dist_to_next = 0xffff;
+        }
+        self.input_pos += size;
+    }
+}
+
+/// Reusable hash and sequence chain tables.
+pub(super) struct Tables {
+    hash: HashChain,
+    seq: SeqChain,
+}
+
+struct MatchHelper {
+    start_pos: u32,
+    max_len: u32,
+    max_dist_hop0: u32,
+    max_dist_hop1_plus: u32,
+    max_chain: u32,
+    nice_len: u32,
+}
+
+/// `PreflateTokenPredictor` + `PreflatePredictorState` (decoder side only).
+pub(super) struct TokenPredictor<'a> {
+    data: &'a [u8],
+    hash: HashChain,
+    seq: SeqChain,
+    params: Params,
+    config: ParserConfig,
+    window_size: u32,
+    max_token_count: u32,
+    fast: bool,
+    prev_len: u32,
+    pending: Token,
+    current_token_count: u32,
+}
+
+impl<'a> TokenPredictor<'a> {
+    /// `tables` recycles the big hash/sequence tables of a previous predictor (see
+    /// [`TokenPredictor::into_tables`]); they are cleared exactly like fresh ones.
+    pub fn new(params: Params, data: &'a [u8], offset: usize, tables: Option<Tables>) -> Self {
+        let (h, s) = match tables {
+            Some(t) => (Some(t.hash), Some(t.seq)),
+            None => (None, None),
+        };
+        let mut p = Self {
+            data,
+            hash: HashChain::new(data, params.mem_level, h),
+            seq: SeqChain::new(data, s),
+            params,
+            config: params.config(),
+            window_size: (1u32 << params.window_bits) & 0xffff,
+            max_token_count: (1u32.wrapping_shl(6 + params.mem_level)).wrapping_sub(1),
+            fast: params.is_fast(),
+            prev_len: 0,
+            pending: Token::NONE,
+            current_token_count: 0,
+        };
+        if data.len() >= 2 {
+            p.hash.update_running_hash(data[0]);
+            p.hash.update_running_hash(data[1]);
+            p.seq.update_seq(data, 2);
+        }
+        p.hash.update_hash(data, offset as u32);
+        p.seq.update_seq(data, offset as u32);
+        p
+    }
+
+    /// Give back the big tables for reuse by the next predictor (avoids ~768 KiB of
+    /// allocation, page faults and allocator churn per meta block).
+    pub fn into_tables(self) -> Tables {
+        Tables { hash: self.hash, seq: self.seq }
+    }
+
+    #[inline]
+    fn cur_pos(&self) -> u32 {
+        self.hash.pos
+    }
+    #[inline]
+    fn available(&self) -> u32 {
+        self.data.len() as u32 - self.hash.pos
+    }
+    #[inline]
+    fn calc_hash(&self) -> u32 {
+        self.hash.next_hash(self.data[self.cur_pos() as usize + 2])
+    }
+    #[inline]
+    fn calc_hash_next(&self) -> u32 {
+        let p = self.cur_pos() as usize;
+        self.hash.next_hash2(self.data[p + 2], self.data[p + 3])
+    }
+
+    pub fn input_eof(&self) -> bool {
+        self.available() == 0
+    }
+
+    fn create_match_helper(
+        &self,
+        prev_len: u32,
+        start_pos: u32,
+        max_depth: u32,
+    ) -> Option<MatchHelper> {
+        let max_len = (self.data.len() as u32).wrapping_sub(start_pos).min(MAX_MATCH);
+        if max_len < (prev_len + 1).max(MIN_MATCH) {
+            return None;
+        }
+        let max_dist_to_start = start_pos.wrapping_sub(u32::from(!self.params.matches_to_start));
+        let (hop0, hop1) = if self.params.very_far_matches {
+            let d = max_dist_to_start.min(self.window_size);
+            (d, d)
+        } else {
+            let max_dist = self.window_size.wrapping_sub(MIN_LOOKAHEAD);
+            (max_dist_to_start.min(max_dist), max_dist_to_start.min(max_dist.wrapping_sub(1)))
+        };
+        let (max_chain, nice_len) = if max_depth > 0 {
+            (max_depth, max_len)
+        } else {
+            let mut c = self.config.max_chain;
+            if prev_len >= self.config.good_length {
+                c >>= 2;
+            }
+            (c, self.config.nice_length.min(max_len))
+        };
+        Some(MatchHelper {
+            start_pos,
+            max_len,
+            max_dist_hop0: hop0,
+            max_dist_hop1_plus: hop1,
+            max_chain,
+            nice_len,
+        })
+    }
+
+    /// zlib's `longest_match` emulation.
+    fn find_match(&self, hash_head: u32, prev_len: u32, offset: u32, max_depth: u32) -> Token {
+        let Some(h) = self.create_match_helper(prev_len, self.cur_pos() + offset, max_depth) else {
+            return Token::NONE;
+        };
+        let ref_pos = h.start_pos.wrapping_sub(self.hash.total_shift);
+        let mut cur = hash_head;
+        let mut dist = ref_pos.wrapping_sub(cur);
+        // zlib quirk: the first chain entry may be farther away than all the following ones.
+        if dist > h.max_dist_hop0 {
+            return Token::NONE;
+        }
+        let prev: &[u16; TABLE] = &self.hash.prev;
+        let d = self.data;
+        let input = h.start_pos as usize;
+        let (max_len, nice_len, max_dist) = (h.max_len, h.nice_len, h.max_dist_hop1_plus);
+        let mut chain = h.max_chain;
+        let mut best_len = prev_len;
+        let mut best_dist = 0u32;
+        // `prefix_compare`'s first test, hoisted: the byte at `best_len` of the input only
+        // changes with `best_len` (always `< max_len <= d.len() - input`).
+        let mut target = d[input + best_len as usize];
+        loop {
+            let m = input - dist as usize;
+            if d[m + best_len as usize] == target {
+                let ml = prefix_compare_tail(d, m, input, best_len, max_len);
+                if ml > best_len {
+                    best_len = ml;
+                    best_dist = dist;
+                    if ml >= nice_len {
+                        break;
+                    }
+                    target = d[input + ml as usize];
+                }
+            }
+            cur = prev[ix(cur)] as u32;
+            dist = ref_pos.wrapping_sub(cur);
+            if cur == 0 || dist > max_dist || chain <= 1 {
+                break;
+            }
+            chain -= 1;
+        }
+        if best_len > prev_len {
+            Token::reference(best_len, best_dist)
+        } else {
+            Token::NONE
+        }
+    }
+
+    fn seq_match(&self, start_pos: u32, hash_head: u32, prev_len: u32, max_depth: u32) -> Token {
+        let mut best = Token::NONE;
+        let Some(h) = self.create_match_helper(prev_len, start_pos, max_depth) else {
+            return best;
+        };
+        let sp = &*self.seq.prev;
+        let cd: &[u32; TABLE] = &self.hash.chain_depth;
+        let hts = self.hash.total_shift;
+        let head_depth = cd[ix(hash_head)];
+        let rel_depth = |pos: u32| head_depth.wrapping_sub(cd[ix(pos.wrapping_sub(hts))]);
+        let mut it = self.seq.iter_from_pos(start_pos);
+        if !it.valid() {
+            return best;
+        }
+        let mut cur_seq_len = self.seq.len(start_pos).min(h.max_len);
+        let mut cur_max_dist = h.max_dist_hop1_plus;
+        let mut best_len = prev_len;
+        if cur_seq_len < MIN_MATCH {
+            // start_pos is inside a longer run: the zlib quirk does not apply.
+            cur_seq_len = it.len(sp).wrapping_sub(it.dist()).min(h.max_len);
+            if cur_seq_len > prev_len && 1 <= h.max_dist_hop0 {
+                best_len = cur_seq_len;
+                best = Token::reference(cur_seq_len, 1);
+            }
+            if best_len >= h.nice_len || !it.next(sp) {
+                return best;
+            }
+            if it.dist() > h.max_dist_hop1_plus.wrapping_add(it.len(sp)).wrapping_sub(MIN_MATCH) {
+                return best;
+            }
+        } else {
+            let min_dist_off = it.len(sp).wrapping_sub(MIN_MATCH);
+            if it.dist() > h.max_dist_hop1_plus.wrapping_add(min_dist_off) {
+                if it.dist() > h.max_dist_hop0.wrapping_add(min_dist_off) {
+                    return best;
+                }
+                let latest_pos = h.start_pos.wrapping_sub(it.dist()).wrapping_add(min_dist_off);
+                if rel_depth(latest_pos) == 0 {
+                    cur_max_dist = h.max_dist_hop0;
+                }
+            }
+        }
+        let d = self.data;
+        let input = start_pos as usize;
+        let mut best_seq_len = cur_seq_len.min(best_len);
+        loop {
+            'body: {
+                let it_len = it.len(sp);
+                if it_len < best_seq_len {
+                    break 'body;
+                }
+                let old_best_seq_len = best_seq_len;
+                best_seq_len = cur_seq_len.min(it_len).min(h.nice_len);
+                let best_dist = it.dist().wrapping_sub(it_len).wrapping_add(best_seq_len);
+                let mut error = 0u32;
+                if best_dist > cur_max_dist {
+                    error = best_dist - cur_max_dist;
+                    if error > it_len.wrapping_sub(MIN_MATCH) {
+                        return best;
+                    }
+                }
+                let depth = rel_depth(h.start_pos.wrapping_sub(best_dist).wrapping_add(error));
+                if depth >= h.max_chain {
+                    error = error.wrapping_add(depth - h.max_chain + 1);
+                    if error > it_len.wrapping_sub(MIN_MATCH) {
+                        return best;
+                    }
+                }
+                if error != 0 {
+                    if best_seq_len > old_best_seq_len.max(MIN_MATCH - 1).wrapping_add(error) {
+                        best = Token::reference(best_seq_len - error, best_dist.wrapping_sub(error));
+                    }
+                    // The length had to be corrected down: no better match can follow.
+                    return best;
+                }
+                if best_seq_len == h.max_len {
+                    return Token::reference(best_seq_len, best_dist);
+                }
+                let m = input.wrapping_sub(best_dist as usize);
+                let ml = best_seq_len
+                    + suffix_compare(
+                        d,
+                        m.wrapping_add(best_seq_len as usize),
+                        input + best_seq_len as usize,
+                        best_len.max(best_seq_len) - best_seq_len,
+                        h.max_len - best_seq_len,
+                    );
+                if ml > best_len {
+                    best_len = ml;
+                    best = Token::reference(ml, best_dist);
+                    if best_len >= h.nice_len {
+                        return best;
+                    }
+                }
+                cur_max_dist = h.max_dist_hop1_plus;
+            }
+            if !it.next(sp) {
+                break;
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn chain_limit(&self, factor: u32) -> u32 {
+        if self.params.zlib_compatible {
+            0
+        } else {
+            factor << self.params.log2_of_max_chain_depth_m1
+        }
+    }
+
+    fn predict_token(&mut self) -> Token {
+        if self.cur_pos() == 0 || self.available() < MIN_MATCH {
+            return Token::LITERAL;
+        }
+        let hash = self.calc_hash();
+        let m = if self.pending.len > 1 {
+            self.pending
+        } else {
+            let head = self.hash.get_head(hash);
+            if !self.fast && self.seq.valid(self.cur_pos()) {
+                self.seq_match(self.cur_pos(), head, self.prev_len, self.chain_limit(1))
+            } else {
+                self.find_match(head, self.prev_len, 0, self.chain_limit(1))
+            }
+        };
+        self.prev_len = 0;
+        self.pending = Token::NONE;
+        if m.len < MIN_MATCH {
+            return Token::LITERAL;
+        }
+        if self.fast {
+            return m;
+        }
+        if m.len == 3 && m.dist > TOO_FAR {
+            return Token::LITERAL;
+        }
+        if m.len < self.config.max_lazy && self.available() >= m.len + 2 {
+            let hash_next = self.calc_hash_next();
+            let head_next = self.hash.get_head(hash_next);
+            let mut next;
+            if !self.fast && self.seq.valid(self.cur_pos() + 1) {
+                next = self.seq_match(self.cur_pos() + 1, head_next, m.len, self.chain_limit(2));
+            } else {
+                next = self.find_match(head_next, m.len, 1, self.chain_limit(2));
+                if ((hash_next ^ hash) & self.hash.hash_mask as u32) == 0 {
+                    let max_size = (self.available() - 1).min(MAX_MATCH);
+                    let p = self.cur_pos() as usize;
+                    let b = self.data[p];
+                    let mut rle = 0u32;
+                    while rle < max_size && self.data[p + 1 + rle as usize] == b {
+                        rle += 1;
+                    }
+                    if rle > m.len && rle >= next.len {
+                        next.len = rle;
+                        next.dist = 1;
+                    }
+                }
+            }
+            if next.len > m.len {
+                self.prev_len = m.len;
+                self.pending = next;
+                if !self.params.zlib_compatible {
+                    self.prev_len = 0;
+                    self.pending = Token::NONE;
+                }
+                return Token::LITERAL;
+            }
+        }
+        m
+    }
+
+    fn repredict_reference(&mut self) -> Option<Token> {
+        if self.cur_pos() == 0 || self.available() < MIN_MATCH {
+            return None;
+        }
+        let head = self.hash.get_head(self.calc_hash());
+        let m = self.find_match(head, 0, 0, 2 << self.params.log2_of_max_chain_depth_m1);
+        self.prev_len = 0;
+        self.pending = Token::NONE;
+        (m.len >= MIN_MATCH).then_some(m)
+    }
+
+    fn first_match(&self, len: u32) -> u32 {
+        let max_len = self.available().min(MAX_MATCH);
+        if max_len < len.max(MIN_MATCH) {
+            return 0;
+        }
+        let cur = self.cur_pos();
+        let cur_max_dist = cur.min(self.window_size);
+        let head = self.hash.get_head(self.calc_hash());
+        let mut it = self.hash.iter_from_node(head, cur, cur_max_dist);
+        if !it.valid {
+            return 0;
+        }
+        let input = cur as usize;
+        loop {
+            let m = input - it.cur_dist as usize;
+            if prefix_compare(self.data, m, input, len.wrapping_sub(1), len) >= len {
+                return it.cur_dist;
+            }
+            if !it.next(&self.hash.prev) {
+                return 0;
+            }
+        }
+    }
+
+    fn hop_match(&self, token: Token, hops: u32) -> u32 {
+        if hops == 0 {
+            return token.dist;
+        }
+        let cur = self.cur_pos();
+        let max_len = self.available().min(MAX_MATCH);
+        if max_len < token.len || token.dist > cur {
+            return 0;
+        }
+        let cur_max_dist = cur.min(self.window_size);
+        let mut it = self.hash.iter_from_pos(cur - token.dist, cur, cur_max_dist);
+        if !it.valid {
+            return 0;
+        }
+        let input = cur as usize;
+        let target = input - token.dist as usize;
+        let best_len = token.len;
+        let mut todo = hops;
+        while todo > 0 {
+            if !it.next(&self.hash.prev) {
+                break;
+            }
+            let m = input - it.cur_dist as usize;
+            if prefix_compare(self.data, m, target, best_len.wrapping_sub(1), best_len) >= best_len {
+                todo -= 1;
+                if todo == 0 {
+                    return it.cur_dist;
+                }
+            }
+        }
+        0
+    }
+
+    fn commit_token(&mut self, t: Token) {
+        if self.fast && t.len > self.config.max_lazy {
+            self.hash.skip_hash(self.data, t.len);
+        } else {
+            self.hash.update_hash(self.data, t.len);
+        }
+        self.seq.update_seq(self.data, t.len);
+    }
+
+    /// `decodeBlock`: rebuild one deflate block's tokens from predictions + corrections.
+    pub fn decode_block(&mut self, c: &mut PredictionDecoder) -> Result<TokenBlock, PreflateError> {
+        let fail = || Err(PreflateError("token prediction failed"));
+        let mut block = TokenBlock::default();
+        self.current_token_count = 0;
+        self.prev_len = 0;
+        self.pending = Token::NONE;
+        let bt = c.m.block_type.decode(&mut c.d);
+        match bt {
+            0 => {
+                block.kind = BlockType::Stored;
+                block.uncompressed_len = c.value(16);
+                if c.m.non_zero_padding.decode(&mut c.d) != 0 {
+                    let count = c.value(3);
+                    if count > 7 {
+                        return fail();
+                    }
+                    block.padding_bit_count = count as u8;
+                    if block.padding_bit_count > 0 {
+                        let n = block.padding_bit_count as u32 - 1;
+                        block.padding_bits = ((1u32 << n) + c.value(n)) as u8;
+                    }
+                }
+                if block.uncompressed_len > self.available() {
+                    return fail();
+                }
+                self.hash.update_hash(self.data, block.uncompressed_len);
+                self.seq.update_seq(self.data, block.uncompressed_len);
+                return Ok(block);
+            }
+            1 => block.kind = BlockType::DynamicHuff,
+            2 => block.kind = BlockType::StaticHuff,
+            _ => return fail(),
+        }
+        let mut check_eob = true;
+        let mut blocksize = 0u32;
+        if c.m.eob_misprediction.decode(&mut c.d) != 0 {
+            let bits = c.value(5);
+            blocksize = if bits >= 2 { c.value(bits.min(32)) } else { bits };
+            check_eob = false;
+            block.tokens.reserve(blocksize.min(1 << 20) as usize);
+        } else {
+            block.tokens.reserve(1 << (6 + self.params.mem_level.min(14)));
+        }
+        loop {
+            let more = if check_eob {
+                !(self.available() == 0 || self.current_token_count == self.max_token_count)
+            } else {
+                self.current_token_count < blocksize
+            };
+            if !more {
+                break;
+            }
+            if self.available() == 0 {
+                // Only reachable with a corrupt explicit block size.
+                return fail();
+            }
+            let mut t = self.predict_token();
+            if t.len == 1 {
+                if c.m.lit_misprediction.decode(&mut c.d) == 0 {
+                    block.tokens.push(t.into());
+                    self.commit_token(t);
+                    self.current_token_count += 1;
+                    continue;
+                }
+                match self.repredict_reference() {
+                    Some(r) => t = r,
+                    None => return fail(),
+                }
+            } else if c.m.ref_misprediction.decode(&mut c.d) != 0 {
+                t = Token::LITERAL;
+                block.tokens.push(t.into());
+                self.commit_token(t);
+                self.current_token_count += 1;
+                continue;
+            }
+            let new_len = c.m.len_correction.decode(&mut c.d, t.len, 3, 258);
+            if new_len != t.len {
+                let hops = c.m.dist_after_len_correction.decode(&mut c.d, 0, 0, 32767);
+                t.len = new_len & 0x1ff;
+                t.dist = self.first_match(t.len) & 0xffff;
+                if hops != 0 {
+                    t.dist = self.hop_match(t, hops) & 0xffff;
+                }
+                if t.len < 3 || t.len > 258 || t.dist == 0 {
+                    return fail();
+                }
+            } else {
+                let hops = c.m.dist_only_correction.decode(&mut c.d, 0, 0, 32767);
+                if hops != 0 {
+                    t.dist = self.hop_match(t, hops) & 0xffff;
+                    if t.dist == 0 {
+                        return fail();
+                    }
+                }
+            }
+            if t.len == 258 {
+                t.irregular258 = c.m.irregular_len258.decode(&mut c.d) != 0;
+            }
+            if t.len > self.available() {
+                return fail();
+            }
+            block.tokens.push(t.into());
+            self.commit_token(t);
+            self.current_token_count += 1;
+        }
+        Ok(block)
+    }
+
+    /// `decodeEOF` (last meta block only).
+    pub fn decode_eof(&self, c: &mut PredictionDecoder) -> bool {
+        if self.available() == 0 {
+            return c.value(1) == 0;
+        }
+        false
+    }
+}

@@ -49,7 +49,12 @@
 - [x] **`xtool` (`XTL0` / `xt2` / `xt3` nativo in Rust, `codecs/xtool.rs`)**:
   - [x] Container `XTL0` completo (header, risorse, LZMA/raw, SREP dedup interno `store_dd`, `DecChunk`, `TStreamHeader` 18B, `EXTENDED_STREAM`, `NESTED_STREAM` ricorsivo, `DUPLICATED_STREAM` ref-counted, gap copy).
   - [x] Restorer nativi bit-exact **ZLib raw deflate** (`libz-sys` statico con `level`/`windowBits`/`memLevel` esatti) e **Zstd** (`zstd` con `compressionLevel`/`windowLog`).
-  - [ ] Estensioni XTool opzionali: LZ4/Oodle (`ooz`) e `preflate` compatibile `preflate_dll.dll` (attualmente gestibili tramite `--arc-ini` / Wine).
+  - [x] **Preflate in Rust puro** (`xt3azp`, `codecs/preflate/`): port del reencoder di preflate (Dirk Steinke, Apache-2.0, la base di `preflate_dll.dll`): coder aritmetico e modelli, hash/seq chain con i reshift a 16 bit, emulazione della ricerca match di zlib, tree predictor e writer deflate, con l'aritmetica wrapping del C++. **Bit-exact su tutti i 27,69 GB di `fg-01`** (109.384 stream), alla pari col C++ compilato con clang. Fixture in `tests/fixtures/preflate` (livelli 1-9, filtered/huffman-only/RLE/fixed, diff multi meta-blocco) e test di robustezza su diff corrotti (niente panic: in release `panic = "abort"`).
+  - [x] **Motore XTL0 parallelo**: read-ahead dei chunk (fino a 6 GiB), pool di worker che ricostruisce gli stream anche a cavallo dei chunk, scrittura ordinata con gap, duplicati e dedup store.
+  - [x] **XTool 0.9 `precomp` (`xt`, `codecs/xt09.rs`)**: formato reverse-engineered (header `u32 0x08000000`; chunk `i32 count`, record `{u8 codec, u8 level, u32 size}`, `i64 block_size`, blocco, `{u32 gap, raw}` per stream, tail; terminatore `-1`); stream reflate `[u24 hif][u8][u32 deflate_size][hif][raw]`.
+  - [x] **Reflate (`hif2raw`) in Rust puro** (`codecs/reflate.rs`): il closed source di Shelwien, ricostruito dal codice macchina di `hif2raw_dll.dll` (disassembly + decompilazione), verificato contro la DLL a livello di token su 77 stream e bit-exact su tutti i 530 stream / **54,7 GB in 46 s** (DLL: 52-80 s, xtool sotto Wine: 85 s). Livelli 1-3 portati ma non coperti dai dati di test.
+  - [ ] Estensioni XTool opzionali: LZ4/Oodle (`ooz`) e `png`.
+  - [ ] Sub-codec `reflate` dentro `XTL0` (oggi `UnsupportedCodec`; il motore hif2raw ora c'è).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
 - [ ] **`mm` (multimedia) / `ppmd`**: codec FreeArc legacy per massima compatibilità con `.arc` storici.
@@ -68,8 +73,12 @@
   - `fg-04.bin`: 9 file + 2 dir (7,71 MiB) estratti e verificati CRC-32 (`0x0895171b`) al 100%.
   - `fg-03.bin`: **5.229 file + 151 dir (517,13 MiB)** estratti e verificati CRC-32 (`0x0895171b`) in **9,9 s (52,2 MiB/s)** con `srep:m3yf` + `dispack070` + `delta` nativi in Rust!
 - [x] **Host CLS nativo (`ClsMain` ABI)**: caricamento dinamico via `libloading` di `cls-*.dll` (Windows) e `cls-*.so`/`.dylib` (Unix) senza overhead di spawn processo (`farc-cls/src/cls_host.rs`).
-- [x] **Cancellazione pulita (`SIGINT` / `SIGTERM`)**: handler `ctrlc` + flag atomico cooperativo in `farc-core` e `farc-cls` che termina subito i worker figli/Wine (`child.kill()`) e ripulisce le directory temporanee RAII (exit code `130`).
-- [ ] **Test end-to-end su `fg-01.bin` + verifica MD5 (`fitgirl.md5`)**: `fg-04.bin`, `fg-03.bin` e `fg-02.bin` già validati 100% nativi; resta `fg-01.bin` (`xt3azp+xt+srep:m3yf+magic2`, 25,79 GiB).
+- [x] **Cancellazione (`SIGINT` / `SIGTERM`)**: handler `ctrlc` + flag atomico cooperativo (exit code `130`).
+  - [ ] Thread bloccati su pipe in-RAM non controllano il flag: una pipeline ferma non reagisce a SIGTERM finché uno stadio non avanza.
+- [x] **Repack completo solo con decoder nativi**: `fg-01`..`fg-04` (34.088 file, 31,6 GB) estratti senza Wine né processi esterni, tutti i CRC-32 verificati, albero confrontato con i listing. Volumi verificati con `fitgirl-bins.md5`.
+- [x] **Bridge `farc-cls` affidabile**: percorsi `arc.ini` stile Windows (`xt\xtool.exe`, maiuscole/minuscole), `current_dir` anche in streaming, errore chiaro se il worker manca (exit 4), stderr non-UTF-8, worker ucciso (process group) quando la pipeline fallisce, fine stream decisa da "processo uscito + pipe vuota" (con Wine `wineserver` eredita le pipe e l'EOF non arriva mai), stdout ignorato in temp-file mode.
+- [x] **Errori della pipeline**: riportato lo stadio a monte che ha fallito (`stage #N 'codec' failed: ...`) invece dell'EOF a valle; `RUST_LOG=debug` traccia stadi e worker.
+- [ ] **Obiettivo ≤ 8 minuti per il repack completo**: oggi **620 s** tutto in Rust (build `target-cpu=native`, Ryzen 5 7600), contro 586 s misurati lo stesso giorno con il vecchio ibrido C++ preflate + `hif2raw_dll.dll`. Il limite è preflate: `xt3azp` da solo impiega ~500 s per 27,7 GB, alla pari col C++ (−2%), ed è latenza di memoria pura (ricerca match di zlib emulata, catene fino a 4096-16384 passi negli stream non-zlib). Provato e scartato: indice esatto su catene a 4-64 byte (più lento), riuso del lavoro del lazy match (vince solo nell'8% dei casi), riciclo delle tabelle (neutro). In pipeline la versione Rust paga ancora ~5% non spiegato rispetto all'ibrido.
 - [ ] **Archivi cifrati & password**: decifratura header/blocchi FreeArc (AES / Twofish / Serpent) con `--password`, `FARC_PASSWORD` o stdin.
 
 ---

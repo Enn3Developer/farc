@@ -6,7 +6,8 @@ use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
 use crate::codecs::{
-    DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec, XToolCodec,
+    DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec,
+    XToolCodec, Xt09Codec,
 };
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
@@ -211,6 +212,7 @@ impl CodecRegistry {
         registry.register(rz.clone());
         registry.register_alias("rzs", rz.clone());
         registry.register_alias("rzw", rz);
+        registry.register(Arc::new(Xt09Codec));
         let xtool = Arc::new(XToolCodec);
         registry.register(xtool.clone());
         for alias in ["xtl", "xt2", "xt2p", "xt3", "xt3p", "xt3zp", "xt3azp"] {

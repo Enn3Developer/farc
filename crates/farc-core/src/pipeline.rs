@@ -543,6 +543,26 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
     })
 }
 
+/// Pick the error to report for a failed solid-block pipeline.
+///
+/// `upstream` holds the producer and codec stage errors in data-flow order. The first one that
+/// is not just "downstream closed" (`BrokenPipe`) is the root cause; downstream EOFs and the file
+/// writer's own error are consequences of it. If every upstream error is a `BrokenPipe`, the
+/// consumer itself failed first (e.g. CRC mismatch, disk full) and its error wins.
+fn select_root_cause<T>(upstream: Vec<FarcError>, consumer: Result<T>) -> Result<T> {
+    let mut downstream_closed = None;
+    for err in upstream {
+        if !err.is_downstream_closed() {
+            return Err(err);
+        }
+        downstream_closed.get_or_insert(err);
+    }
+    match (consumer, downstream_closed) {
+        (Ok(_), Some(err)) => Err(err),
+        (res, _) => res,
+    }
+}
+
 /// Extract all solid blocks of an already-opened FreeArc archive using a multi-threaded
 /// in-RAM streaming pipeline.
 pub fn extract_archive<R, F>(
@@ -662,11 +682,38 @@ where
                 };
 
                 let mut stage_in = prev_reader;
+                let block_index = block.index;
                 let handle = scope.spawn(move || -> Result<u64> {
-                    let written =
-                        decoder.decode(&mut stage_in, &mut stage_out, &spec.params, expected_orig)?;
-                    stage_out.flush()?;
-                    Ok(written)
+                    let started = Instant::now();
+                    tracing::debug!(block = block_index, stage = idx, codec = %spec, "stage started");
+                    let res = decoder
+                        .decode(&mut stage_in, &mut stage_out, &spec.params, expected_orig)
+                        .and_then(|written| {
+                            stage_out.flush()?;
+                            Ok(written)
+                        });
+                    match &res {
+                        Ok(written) => tracing::debug!(
+                            block = block_index,
+                            stage = idx,
+                            codec = %spec,
+                            bytes_out = written,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "stage finished"
+                        ),
+                        Err(e) => tracing::debug!(
+                            block = block_index,
+                            stage = idx,
+                            codec = %spec,
+                            error = %e,
+                            "stage failed"
+                        ),
+                    }
+                    res.map_err(|e| FarcError::Stage {
+                        index: idx,
+                        codec: spec.to_string(),
+                        source: Box::new(e),
+                    })
                 });
 
                 stage_handles.push(handle);
@@ -689,28 +736,40 @@ where
             // Drop final_reader so any upstream stage still writing gets BrokenPipe cleanly on error.
             drop(final_reader);
 
-            let prod_res = producer_handle
-                .join()
-                .map_err(|_| FarcError::CorruptedBlock {
+            // Join everything, then report the *root cause*: the most upstream failure that is not
+            // merely a reaction to a downstream consumer closing its pipe. A dead worker in stage
+            // k makes stage k+1 and the file writer see a truncated stream; reporting their EOF
+            // instead of stage k's real error hides why extraction failed.
+            let mut upstream_errors: Vec<FarcError> = Vec::new();
+            match producer_handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => upstream_errors.push(e),
+                Err(_) => upstream_errors.push(FarcError::CorruptedBlock {
                     offset: block.offset,
                     reason: "archive reader thread panicked".to_string(),
-                })?;
-
-            for handle in stage_handles {
-                let stage_res = handle.join().map_err(|_| FarcError::CorruptedBlock {
-                    offset: block.offset,
-                    reason: "codec stage thread panicked".to_string(),
-                })?;
-                if write_res.is_ok() {
-                    stage_res?;
+                }),
+            }
+            for (idx, handle) in stage_handles.into_iter().enumerate() {
+                match handle.join() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => upstream_errors.push(e),
+                    Err(_) => upstream_errors.push(FarcError::Stage {
+                        index: idx,
+                        codec: block
+                            .compressor
+                            .decompression_order()
+                            .nth(idx)
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                        source: Box::new(FarcError::CorruptedBlock {
+                            offset: block.offset,
+                            reason: "codec stage thread panicked".to_string(),
+                        }),
+                    }),
                 }
             }
 
-            if write_res.is_ok() {
-                prod_res?;
-            }
-
-            write_res
+            select_root_cause(upstream_errors, write_res)
         });
 
         let (f_cnt, s_cnt, d_cnt) = block_result?;
@@ -754,14 +813,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extracts_multi_file_storing_archive_with_crc_verification() {
+    const FILE1: &[u8] = b"first file payload - blazingly fast!";
+    const FILE2: &[u8] = b"second file payload in nested dir!";
+
+    /// Minimal 2-file FreeArc archive whose solid data block declares `data_method`
+    /// (payload stored raw, so any chain that passes bytes through reproduces it).
+    fn build_two_file_archive(data_method: &str) -> (Vec<u8>, u64) {
         let mut archive = Vec::new();
         archive.extend_from_slice(&ARC_MAGIC);
         archive.extend_from_slice(&[0x00, 0x00, 0x06, 0x07]);
 
-        let file1 = b"first file payload - blazingly fast!";
-        let file2 = b"second file payload in nested dir!";
+        let (file1, file2) = (FILE1, FILE2);
         let data_offset = archive.len() as u64;
         archive.extend_from_slice(file1);
         archive.extend_from_slice(file2);
@@ -771,7 +833,8 @@ mod tests {
         let mut dir_buf = Vec::new();
         write_freearc_int(&mut dir_buf, 1); // 1 solid block
         write_freearc_int(&mut dir_buf, 2); // 2 files in solid block
-        dir_buf.extend_from_slice(b"storing\0");
+        dir_buf.extend_from_slice(data_method.as_bytes());
+        dir_buf.push(0);
         write_freearc_int(&mut dir_buf, dir_offset - data_offset);
         write_freearc_int(&mut dir_buf, comp_size);
         write_freearc_int(&mut dir_buf, 2); // 2 dirs
@@ -816,6 +879,13 @@ mod tests {
         let descr_crc = compute_crc32(&descr);
         descr.extend_from_slice(&descr_crc.to_le_bytes());
         archive.extend_from_slice(&descr);
+        (archive, comp_size)
+    }
+
+    #[test]
+    fn extracts_multi_file_storing_archive_with_crc_verification() {
+        let (archive, comp_size) = build_two_file_archive("storing");
+        let (file1, file2) = (FILE1, FILE2);
 
         let registry = CodecRegistry::with_builtins();
         let mut cursor = Cursor::new(archive);
@@ -843,6 +913,98 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, ProgressEvent::Completed { .. })));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Test codec that consumes a few bytes and then dies, like a crashed external worker.
+    struct DyingCodec;
+
+    impl crate::codec::CodecDecoder for DyingCodec {
+        fn info(&self) -> crate::codec::CodecInfo {
+            crate::codec::CodecInfo {
+                name: "dying".to_string(),
+                kind: crate::codec::CodecKind::Native,
+                description: "test codec that fails mid-stream".to_string(),
+                available: true,
+            }
+        }
+
+        fn decode(
+            &self,
+            input: &mut dyn Read,
+            output: &mut dyn Write,
+            _params: &[String],
+            _orig_size: Option<u64>,
+        ) -> Result<u64> {
+            let mut buf = [0u8; 4];
+            input.read_exact(&mut buf)?;
+            output.write_all(&buf)?;
+            Err(FarcError::CorruptedBlock {
+                offset: 4,
+                reason: "worker exited with code 53".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn reports_failing_upstream_stage_instead_of_downstream_eof() {
+        // Compression order `storing+dying` => decompression: dying (stage 0) -> storing (stage 1).
+        // Stage 0 dies after 4 bytes; stage 1 and the file writer then see a truncated stream.
+        let (archive, _) = build_two_file_archive("storing+dying");
+        let mut registry = CodecRegistry::with_builtins();
+        registry.register(Arc::new(DyingCodec));
+        let mut cursor = Cursor::new(archive);
+        let meta = open_archive(&mut cursor, &registry).unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!("farc_test_dying_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let opts = ExtractOptions {
+            output_dir: tmp_dir.clone(),
+            verify_crc: true,
+            ..Default::default()
+        };
+
+        let err = extract_archive(&mut cursor, &meta, &registry, &opts, |_| {}).unwrap_err();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        match &err {
+            FarcError::Stage { index, codec, source } => {
+                assert_eq!(*index, 0);
+                assert_eq!(codec, "dying");
+                assert!(matches!(**source, FarcError::CorruptedBlock { .. }), "{source:?}");
+            }
+            other => panic!("expected stage #0 'dying' error, got: {other}"),
+        }
+        assert!(err.to_string().contains("worker exited with code 53"), "{err}");
+    }
+
+    #[test]
+    fn root_cause_prefers_consumer_error_over_upstream_broken_pipe() {
+        let broken = || {
+            FarcError::Stage {
+                index: 1,
+                codec: "rz".to_string(),
+                source: Box::new(FarcError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "downstream stage closed",
+                ))),
+            }
+        };
+        let crc = || FarcError::CrcMismatch { expected: 1, actual: 2 };
+
+        // Consumer failed first (CRC) and upstream stages only saw the pipe close.
+        let res: Result<()> = select_root_cause(vec![broken()], Err(crc()));
+        assert!(matches!(res, Err(FarcError::CrcMismatch { .. })));
+
+        // A real upstream error wins over the consumer's EOF.
+        let res: Result<()> = select_root_cause(
+            vec![broken(), FarcError::UnsupportedCodec("x".into())],
+            Err(FarcError::UnexpectedEof("solid data block stream")),
+        );
+        assert!(matches!(res, Err(FarcError::UnsupportedCodec(_))));
+
+        // Consumer OK but a stage still broke: keep reporting it (old behaviour).
+        let res: Result<()> = select_root_cause(vec![broken()], Ok(()));
+        assert!(res.unwrap_err().is_downstream_closed());
     }
 
     #[test]

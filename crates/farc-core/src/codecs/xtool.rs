@@ -8,12 +8,15 @@
 //!   `DUPLICATED_STREAM` (in-memory ref-counted `DataMgr`), and raw gap interleaved copies.
 //! - Native bit-exact stream restorers:
 //!   - **ZLib (`zlib`)**: exact `deflateInit2` (`level`, `windowBits`, `memLevel`) via `libz-sys`.
-//!   - **Preflate (`preflate`)**: exact deflate stream reconstruction via `preflate-rs`.
+//!   - **Preflate (`preflate`)**: exact deflate reconstruction by the pure-Rust preflate
+//!     reencoder in [`super::preflate`] (a port of the code behind XTool's `preflate_dll.dll`).
 //!   - **Zstd (`zstd`)**: exact `ZSTD_compress2` (`compressionLevel`, `windowLog`) via `zstd`.
+//! - Streams are restored by a worker pool across chunk boundaries; output order is preserved.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::mem::MaybeUninit;
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind, LzmaCodec};
 use crate::codecs::SrepCodec;
@@ -227,10 +230,25 @@ fn restore_zstd(input: &[u8], old_size: usize, option: i32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Exact deflate reconstruction from preflate's `unpacked + diff` (XTool `preflate` sub-codec).
+fn restore_preflate(unpacked: &[u8], diff: &[u8], old_size: usize) -> Result<Vec<u8>> {
+    match super::preflate::preflate_reencode(diff, unpacked) {
+        Ok(out) if out.len() == old_size => Ok(out),
+        Ok(out) => Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool preflate rebuilt {} of {old_size} bytes", out.len()),
+        }),
+        Err(e) => Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool preflate reencode failed: {e}"),
+        }),
+    }
+}
+
 fn restore_stream(
     family: RestorerFamily,
     input: &[u8],
-    _ext: Option<&[u8]>,
+    ext: Option<&[u8]>,
     sh: StreamHeader,
 ) -> Result<Vec<u8>> {
     let old_size = sh.old_size as usize;
@@ -240,7 +258,13 @@ fn restore_stream(
             match sub {
                 0 => restore_zlib_raw(input, old_size, sh.option),
                 1 => Err(FarcError::UnsupportedCodec("xtool:reflate".to_string())),
-                2 => Err(FarcError::UnsupportedCodec("xtool:preflate".to_string())),
+                2 => {
+                    let diff = ext.ok_or_else(|| FarcError::CorruptedBlock {
+                        offset: 0,
+                        reason: "xtool preflate stream without reconstruction data".to_string(),
+                    })?;
+                    restore_preflate(input, diff, old_size)
+                }
                 3 => Err(FarcError::UnsupportedCodec("xtool:png".to_string())),
                 other => Err(FarcError::UnsupportedCodec(format!("xtool:zlib_sub_{other}"))),
             }
@@ -250,6 +274,43 @@ fn restore_stream(
             "xtool:codec_id_{id}"
         ))),
     }
+}
+
+/// Split a stream's block slice into (main, ext) and resolve nested XTool chunks, then restore it.
+/// Pure function of its inputs, so streams can be restored on any thread.
+fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader) -> Result<Vec<u8>> {
+    let raw_new_size = slice.len();
+    let (mut main_bytes, mut ext_bytes): (&[u8], Option<&[u8]>) =
+        if (sh.kind & EXTENDED_STREAM) != 0 {
+            if raw_new_size < 4 {
+                return Err(FarcError::UnexpectedEof("xtool ext_size"));
+            }
+            let ext_sz =
+                u32::from_le_bytes(slice[raw_new_size - 4..].try_into().unwrap()) as usize;
+            let main_sz = raw_new_size
+                .checked_sub(ext_sz + 4)
+                .ok_or(FarcError::UnexpectedEof("xtool extended stream"))?;
+            (&slice[..main_sz], Some(&slice[main_sz..main_sz + ext_sz]))
+        } else {
+            (slice, None)
+        };
+
+    let mut nested_out = Vec::new();
+    if (sh.kind & NESTED_STREAM) != 0 {
+        let mut nested = XToolState::new(method.to_string(), -2);
+        nested.dec_chunk(&mut Cursor::new(main_bytes), &mut nested_out, 1)?;
+        let n_main = u32::from_le_bytes(nested_out[0..4].try_into().unwrap()) as usize;
+        main_bytes = &nested_out[4..4 + n_main];
+        let ext_off = 4 + n_main;
+        if ext_off + 4 <= nested_out.len() {
+            let n_ext =
+                u32::from_le_bytes(nested_out[ext_off..ext_off + 4].try_into().unwrap()) as usize;
+            ext_bytes = Some(&nested_out[ext_off + 4..ext_off + 4 + n_ext]);
+        }
+    }
+
+    let family = resolve_codec_family(sh.codec, method);
+    restore_stream(family, main_bytes, ext_bytes, sh)
 }
 
 struct XToolState {
@@ -262,6 +323,17 @@ struct XToolState {
 }
 
 impl XToolState {
+    fn new(method: String, store_dd: i32) -> Self {
+        Self {
+            method,
+            store_dd,
+            dd_entries: Vec::new(),
+            dd_index1: -1,
+            dd_index2: 0,
+            dup_store: HashMap::new(),
+        }
+    }
+
     fn load_resources(r: &mut dyn Read) -> Result<()> {
         let count = read_i32_le(r)?;
         for _ in 0..count {
@@ -275,142 +347,307 @@ impl XToolState {
         Ok(())
     }
 
+    /// Read the depth-0 dedup table (when present) and return the reader for the chunk stream.
+    fn read_dd_table(&mut self, input: &mut dyn Read) -> Result<()> {
+        let dd_count = read_u32_le(input)? as usize;
+        self.dd_entries.reserve(dd_count);
+        for _ in 0..dd_count {
+            let idx = read_i32_le(input)?;
+            let cnt = read_i32_le(input)?;
+            self.dd_entries.push((idx, cnt));
+        }
+        self.dd_index1 = -1;
+        self.dd_index2 = 0;
+        let _dd_mem_size = read_i64_le(input)?;
+        Ok(())
+    }
+
+    /// Sequential chunk decoder; used for nested streams (`depth > 0`).
     fn dec_chunk(&mut self, input: &mut dyn Read, output: &mut dyn Write, depth: usize) -> Result<u64> {
         let mut written = 0u64;
-        if depth == 0 && self.store_dd > -2 {
-            let dd_count = read_u32_le(input)? as usize;
-            self.dd_entries.reserve(dd_count);
-            for _ in 0..dd_count {
-                let idx = read_i32_le(input)?;
-                let cnt = read_i32_le(input)?;
-                self.dd_entries.push((idx, cnt));
+        let mut stream_count = read_i32_le(input)?;
+        while stream_count >= 0 {
+            let block_size = read_i64_le(input)? as usize;
+            if stream_count > 0 {
+                let sc = stream_count as usize;
+                let mut headers = Vec::with_capacity(sc);
+                for _ in 0..sc {
+                    headers.push(StreamHeader::read_from(input)?);
+                }
+                let mut block_data = vec![0u8; block_size];
+                input.read_exact(&mut block_data)?;
+
+                let mut pos = 0usize;
+                for sh in headers {
+                    let gap = read_u32_le(input)? as usize;
+                    if gap > 0 {
+                        copy_exact(input, output, gap)?;
+                        written += gap as u64;
+                    }
+                    let n = sh.new_size as usize;
+                    let slice = block_data
+                        .get(pos..pos + n)
+                        .ok_or(FarcError::UnexpectedEof("xtool stream block"))?;
+                    pos += n;
+                    if (sh.kind & DUPLICATED_STREAM) != 0 {
+                        return Err(FarcError::UnsupportedCodec(format!(
+                            "xtool duplicated stream inside nested chunk (depth {depth})"
+                        )));
+                    }
+                    let restored = restore_entry(&self.method, slice, sh)?;
+                    output.write_all(&restored)?;
+                    written += restored.len() as u64;
+                }
             }
-            self.dd_index1 = -1;
-            self.dd_index2 = 0;
-            let _dd_mem_size = read_i64_le(input)?;
+            let tail_gap = read_u32_le(input)? as usize;
+            if tail_gap > 0 {
+                copy_exact(input, output, tail_gap)?;
+                written += tail_gap as u64;
+            }
+            stream_count = read_i32_le(input)?;
+        }
+        Ok(written)
+    }
+
+    /// Parallel top-level decoder: chunks are read ahead while a worker pool restores their
+    /// streams (across chunk boundaries); the calling thread writes everything back in order.
+    fn dec_top(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<u64> {
+        if self.store_dd > -2 {
+            self.read_dd_table(input)?;
         }
 
-        // If `store_dd > 0` at depth 0, the remainder of the stream is SREP-compressed!
+        // If `store_dd > 0`, the remainder of the stream is SREP-compressed.
         let mut srep_buf = Vec::new();
         let mut srep_cursor;
-        let reader: &mut dyn Read = if depth == 0 && self.store_dd > 0 {
-            let srep = SrepCodec::new();
-            srep.decode(input, &mut srep_buf, &[], None)?;
+        let reader: &mut dyn Read = if self.store_dd > 0 {
+            SrepCodec::new().decode(input, &mut srep_buf, &[], None)?;
             srep_cursor = Cursor::new(srep_buf.as_slice());
             &mut srep_cursor
         } else {
             input
         };
+        Self::load_resources(reader)?;
 
-        if depth == 0 {
-            Self::load_resources(reader)?;
-        }
+        let workers = std::env::var("FARC_XTOOL_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+            .clamp(1, 64);
+        let queue = JobQueue::default();
+        let method = self.method.clone();
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| queue.run_worker(&method));
+            }
+            let res = self.pump_chunks(reader, output, &queue);
+            queue.shutdown();
+            res
+        })
+    }
+
+    fn pump_chunks(
+        &mut self,
+        reader: &mut dyn Read,
+        output: &mut dyn Write,
+        queue: &JobQueue,
+    ) -> Result<u64> {
+        /// Upper bound of chunk data (blocks + raw gaps) buffered ahead of the writer.
+        const MAX_INFLIGHT_BYTES: usize = 6 << 30;
+
+        let mut written = 0u64;
+        let mut pending: std::collections::VecDeque<Arc<Chunk>> = Default::default();
+        let mut inflight = 0usize;
+
         let mut stream_count = read_i32_le(reader)?;
         while stream_count >= 0 {
-            let block_size = read_i64_le(reader)? as usize;
-            if stream_count > 0 {
-                let sc = stream_count as usize;
-                let mut headers = Vec::with_capacity(sc);
-                for _ in 0..sc {
-                    headers.push(StreamHeader::read_from(reader)?);
-                }
-                let mut block_data = vec![0u8; block_size];
-                reader.read_exact(&mut block_data)?;
-
-                let mut pos = 0usize;
-                for sh in headers {
-                    let gap = read_u32_le(reader)? as usize;
-                    if gap > 0 {
-                        copy_exact(reader, output, gap)?;
-                        written += gap as u64;
-                    }
-
-                    let raw_new_size = sh.new_size as usize;
-                    let slice = &block_data[pos..pos + raw_new_size];
-                    pos += raw_new_size;
-
-                    let (mut main_bytes, mut ext_bytes): (&[u8], Option<&[u8]>) =
-                        if (sh.kind & EXTENDED_STREAM) != 0 {
-                            if raw_new_size < 4 {
-                                return Err(FarcError::UnexpectedEof("xtool ext_size"));
-                            }
-                            let ext_sz = u32::from_le_bytes(
-                                slice[raw_new_size - 4..raw_new_size].try_into().unwrap(),
-                            ) as usize;
-                            let main_sz = raw_new_size - ext_sz - 4;
-                            (&slice[..main_sz], Some(&slice[main_sz..main_sz + ext_sz]))
-                        } else {
-                            (slice, None)
-                        };
-
-                    let mut nested_out = Vec::new();
-                    if (sh.kind & NESTED_STREAM) != 0 {
-                        let mut cur = Cursor::new(main_bytes);
-                        self.dec_chunk(&mut cur, &mut nested_out, depth + 1)?;
-                        let n_main = u32::from_le_bytes(nested_out[0..4].try_into().unwrap()) as usize;
-                        main_bytes = &nested_out[4..4 + n_main];
-                        let ext_off = 4 + n_main;
-                        if ext_off + 4 <= nested_out.len() {
-                            let n_ext = u32::from_le_bytes(
-                                nested_out[ext_off..ext_off + 4].try_into().unwrap(),
-                            ) as usize;
-                            ext_bytes = Some(&nested_out[ext_off + 4..ext_off + 4 + n_ext]);
-                        }
-                    }
-
-                    if depth == 0 && self.store_dd > -2 {
-                        self.dd_index1 += 1;
-                    }
-
-                    if (sh.kind & DUPLICATED_STREAM) != 0 {
-                        let key = sh.option;
-                        let remove = if let Some((data, rem)) = self.dup_store.get_mut(&key) {
-                            output.write_all(data)?;
-                            written += data.len() as u64;
-                            *rem -= 1;
-                            *rem <= 0
-                        } else {
-                            return Err(FarcError::CorruptedBlock {
-                                offset: 0,
-                                reason: format!("xtool missing deduplicated stream {key}"),
-                            });
-                        };
-                        if remove {
-                            self.dup_store.remove(&key);
-                        }
-                        continue;
-                    }
-
-                    let family = resolve_codec_family(sh.codec, &self.method);
-                    let restored = restore_stream(family, main_bytes, ext_bytes, sh)?;
-
-                    if depth == 0
-                        && self.store_dd > -2
-                        && self.dd_index2 < self.dd_entries.len()
-                        && self.dd_index1 == self.dd_entries[self.dd_index2].0
-                    {
-                        let cnt = self.dd_entries[self.dd_index2].1;
-                        self.dup_store.insert(self.dd_index1, (restored.clone(), cnt));
-                        self.dd_index2 += 1;
-                    }
-
-                    output.write_all(&restored)?;
-                    written += restored.len() as u64;
+            let chunk = Arc::new(Chunk::read(reader, stream_count as usize)?);
+            for (idx, entry) in chunk.entries.iter().enumerate() {
+                if (entry.header.kind & DUPLICATED_STREAM) == 0 {
+                    queue.push(Job { chunk: Arc::clone(&chunk), idx });
                 }
             }
+            inflight += chunk.buffered_bytes();
+            pending.push_back(chunk);
 
-            let tail_gap = read_u32_le(reader)? as usize;
-            if tail_gap > 0 {
-                copy_exact(reader, output, tail_gap)?;
-                written += tail_gap as u64;
-            }
-            if depth == 0 {
-                Self::load_resources(reader)?;
-            }
+            Self::load_resources(reader)?;
             stream_count = read_i32_le(reader)?;
-        }
 
+            while inflight > MAX_INFLIGHT_BYTES {
+                let Some(front) = pending.pop_front() else { break };
+                inflight -= front.buffered_bytes();
+                written += self.write_chunk(&front, output)?;
+            }
+        }
+        while let Some(front) = pending.pop_front() {
+            written += self.write_chunk(&front, output)?;
+        }
         Ok(written)
+    }
+
+    fn write_chunk(&mut self, chunk: &Chunk, output: &mut dyn Write) -> Result<u64> {
+        let mut written = 0u64;
+        for (idx, entry) in chunk.entries.iter().enumerate() {
+            output.write_all(&entry.gap)?;
+            written += entry.gap.len() as u64;
+
+            if self.store_dd > -2 {
+                self.dd_index1 += 1;
+            }
+
+            if (entry.header.kind & DUPLICATED_STREAM) != 0 {
+                let key = entry.header.option;
+                let remove = if let Some((data, rem)) = self.dup_store.get_mut(&key) {
+                    output.write_all(data)?;
+                    written += data.len() as u64;
+                    *rem -= 1;
+                    *rem <= 0
+                } else {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: 0,
+                        reason: format!("xtool missing deduplicated stream {key}"),
+                    });
+                };
+                if remove {
+                    self.dup_store.remove(&key);
+                }
+                continue;
+            }
+
+            let restored = chunk.take_result(idx)?;
+            if self.store_dd > -2
+                && self.dd_index2 < self.dd_entries.len()
+                && self.dd_index1 == self.dd_entries[self.dd_index2].0
+            {
+                let cnt = self.dd_entries[self.dd_index2].1;
+                self.dup_store.insert(self.dd_index1, (restored.clone(), cnt));
+                self.dd_index2 += 1;
+            }
+            output.write_all(&restored)?;
+            written += restored.len() as u64;
+        }
+        output.write_all(&chunk.tail)?;
+        written += chunk.tail.len() as u64;
+        Ok(written)
+    }
+}
+
+/// One stream of a buffered chunk.
+struct ChunkEntry {
+    header: StreamHeader,
+    /// Byte range of this stream inside `Chunk::block`.
+    range: std::ops::Range<usize>,
+    /// Raw bytes copied verbatim before the restored stream.
+    gap: Vec<u8>,
+}
+
+/// A fully buffered XTool chunk awaiting restoration.
+struct Chunk {
+    block: Vec<u8>,
+    entries: Vec<ChunkEntry>,
+    tail: Vec<u8>,
+    results: Mutex<Vec<Option<Result<Vec<u8>>>>>,
+    ready: Condvar,
+}
+
+impl Chunk {
+    fn read(reader: &mut dyn Read, stream_count: usize) -> Result<Self> {
+        let block_size = read_i64_le(reader)? as usize;
+        let mut headers = Vec::with_capacity(stream_count);
+        let mut block = Vec::new();
+        if stream_count > 0 {
+            for _ in 0..stream_count {
+                headers.push(StreamHeader::read_from(reader)?);
+            }
+            block = vec![0u8; block_size];
+            reader.read_exact(&mut block)?;
+        }
+        let mut entries = Vec::with_capacity(stream_count);
+        let mut pos = 0usize;
+        for header in headers {
+            let gap_len = read_u32_le(reader)? as usize;
+            let mut gap = vec![0u8; gap_len];
+            reader.read_exact(&mut gap)?;
+            let end = pos + header.new_size as usize;
+            if end > block.len() {
+                return Err(FarcError::UnexpectedEof("xtool stream block"));
+            }
+            entries.push(ChunkEntry { header, range: pos..end, gap });
+            pos = end;
+        }
+        let tail_len = read_u32_le(reader)? as usize;
+        let mut tail = vec![0u8; tail_len];
+        reader.read_exact(&mut tail)?;
+        let results = Mutex::new((0..entries.len()).map(|_| None).collect());
+        Ok(Self { block, entries, tail, results, ready: Condvar::new() })
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.block.len() + self.tail.len() + self.entries.iter().map(|e| e.gap.len()).sum::<usize>()
+    }
+
+    fn store_result(&self, idx: usize, res: Result<Vec<u8>>) {
+        self.results.lock().unwrap()[idx] = Some(res);
+        self.ready.notify_all();
+    }
+
+    /// Block until stream `idx` is restored and take its bytes.
+    fn take_result(&self, idx: usize) -> Result<Vec<u8>> {
+        let mut guard = self.results.lock().unwrap();
+        loop {
+            if let Some(res) = guard[idx].take() {
+                return res;
+            }
+            guard = self.ready.wait(guard).unwrap();
+        }
+    }
+}
+
+struct Job {
+    chunk: Arc<Chunk>,
+    idx: usize,
+}
+
+/// FIFO job queue shared by the restore workers (chunk order => earlier output finishes first).
+#[derive(Default)]
+struct JobQueue {
+    state: Mutex<(std::collections::VecDeque<Job>, bool)>,
+    available: Condvar,
+}
+
+impl JobQueue {
+    fn push(&self, job: Job) {
+        self.state.lock().unwrap().0.push_back(job);
+        self.available.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.1 = true;
+        st.0.clear();
+        drop(st);
+        self.available.notify_all();
+    }
+
+    fn run_worker(&self, method: &str) {
+        loop {
+            let job = {
+                let mut st = self.state.lock().unwrap();
+                loop {
+                    if st.1 {
+                        return;
+                    }
+                    if let Some(job) = st.0.pop_front() {
+                        break job;
+                    }
+                    st = self.available.wait(st).unwrap();
+                }
+            };
+            let entry = &job.chunk.entries[job.idx];
+            let slice = &job.chunk.block[entry.range.clone()];
+            let res = restore_entry(method, slice, entry.header);
+            job.chunk.store_result(job.idx, res);
+        }
     }
 }
 
@@ -441,22 +678,14 @@ pub fn decode_xtool_stream(input: &mut dyn Read, output: &mut dyn Write) -> Resu
     let store_dd = read_i32_le(input)?;
     let compressed = read_u8(input)?;
 
-    let mut state = XToolState {
-        method,
-        store_dd,
-        dd_entries: Vec::new(),
-        dd_index1: -1,
-        dd_index2: 0,
-        dup_store: HashMap::new(),
-    };
-
+    let mut state = XToolState::new(method, store_dd);
     match compressed {
-        0 => state.dec_chunk(input, output, 0),
+        0 => state.dec_top(input, output),
         1 => {
             let mut decomp = Vec::new();
             LzmaCodec.decode(input, &mut decomp, &[], None)?;
             let mut cur = Cursor::new(decomp.as_slice());
-            state.dec_chunk(&mut cur, output, 0)
+            state.dec_top(&mut cur, output)
         }
         other => Err(FarcError::UnsupportedCodec(format!(
             "xtool_outer_compression_{other}"
@@ -609,4 +838,146 @@ mod tests {
         expected.extend_from_slice(b"ZZ");
         assert_eq!(out, expected);
     }
+
+    /// Raw deflate with explicit zlib parameters (test helper).
+    fn deflate_raw(data: &[u8], level: i32, mem_level: i32) -> Vec<u8> {
+        deflate_raw_strategy(data, level, mem_level, libz_sys::Z_DEFAULT_STRATEGY)
+    }
+
+
+    struct FixtureCase {
+        name: &'static str,
+        len: usize,
+        seed: u32,
+        level: i32,
+        mem: i32,
+        strategy: i32,
+    }
+
+    /// Streams covered by `tests/fixtures/preflate/*.diff`: diffs made by the reference C++
+    /// preflate (`preflate_decode`) from this zlib output. The `*_multi` ones were split into
+    /// 64 KiB meta blocks, the rest use a single meta block.
+    fn fixture_cases() -> Vec<FixtureCase> {
+        let c = |name, len, seed, level, mem, strategy| FixtureCase { name, len, seed, level, mem, strategy };
+        vec![
+            c("l1_m8", 70_000, 1, 1, 8, 0),
+            c("l3_m5", 90_000, 2, 3, 5, 0),
+            c("l4_m7", 90_000, 3, 4, 7, 0),
+            c("l6_m9", 120_000, 4, 6, 9, 0),
+            c("l9_m8", 200_000, 5, 9, 8, 0),
+            c("l7_filtered", 90_000, 7, 7, 8, 1),
+            c("l6_huffonly", 60_000, 8, 6, 8, 2),
+            c("l6_rle", 90_000, 9, 6, 8, 3),
+            c("l9_fixed", 90_000, 10, 9, 8, 4),
+            c("l9_multi", 300_000, 11, 9, 8, 0),
+            c("l6_rle_multi", 200_000, 12, 6, 8, 3),
+        ]
+    }
+
+    /// Deterministic mixed data: words, noise and byte runs (exercises the run "seq chain").
+    fn fixture_data(len: usize, seed: u32) -> Vec<u8> {
+        let words = [&b"texture "[..], b"mesh ", b"bloodborne ", b"yharnam ", b"\x00\x01\x02", b"lantern "];
+        let mut x = seed.wrapping_mul(0x9e37_79b9) ^ 0x1234_5678;
+        let mut data = Vec::with_capacity(len + 300);
+        while data.len() < len {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match x >> 29 {
+                0 => data.extend(std::iter::repeat_n((x >> 8) as u8, 3 + (x >> 12) as usize % 300)),
+                1 => data.extend((0..(x >> 16) as usize % 40).map(|i| (x >> (i % 24)) as u8)),
+                _ => {
+                    data.extend_from_slice(words[(x >> 24) as usize % words.len()]);
+                    data.push((x >> 8) as u8);
+                }
+            }
+        }
+        data.truncate(len);
+        data
+    }
+
+    fn deflate_raw_strategy(data: &[u8], level: i32, mem_level: i32, strategy: i32) -> Vec<u8> {
+        let mut out = vec![0u8; data.len() + data.len() / 8 + 1024];
+        unsafe {
+            let mut strm = Box::new(MaybeUninit::<libz_sys::z_stream>::zeroed());
+            let p = strm.as_mut_ptr();
+            assert_eq!(
+                libz_sys::deflateInit2_(
+                    p,
+                    level,
+                    libz_sys::Z_DEFLATED,
+                    -15,
+                    mem_level,
+                    strategy,
+                    libz_sys::zlibVersion(),
+                    std::mem::size_of::<libz_sys::z_stream>() as i32,
+                ),
+                libz_sys::Z_OK
+            );
+            (*p).next_in = data.as_ptr() as *mut u8;
+            (*p).avail_in = data.len() as u32;
+            (*p).next_out = out.as_mut_ptr();
+            (*p).avail_out = out.len() as u32;
+            assert_eq!(libz_sys::deflate(p, libz_sys::Z_FINISH), libz_sys::Z_STREAM_END);
+            let n = (*p).total_out as usize;
+            libz_sys::deflateEnd(p);
+            out.truncate(n);
+        }
+        out
+    }
+
+    #[test]
+    fn preflate_fixtures_rebuild_identical_deflate() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/preflate");
+        for case in fixture_cases() {
+            let diff = std::fs::read(format!("{dir}/{}.diff", case.name)).unwrap();
+            let data = fixture_data(case.len, case.seed);
+            let deflate = deflate_raw_strategy(&data, case.level, case.mem, case.strategy);
+            let rebuilt = restore_preflate(&data, &diff, deflate.len())
+                .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            assert!(rebuilt == deflate, "{}: rebuilt deflate differs", case.name);
+        }
+    }
+
+    /// Corrupt diffs (truncated, bit-flipped, noise) must fail or produce garbage, never panic
+    /// (release builds abort on panic).
+    #[test]
+    fn preflate_survives_corrupt_diffs() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/preflate");
+        let mut x = 0x2545_f491u32;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for case in fixture_cases() {
+            let diff = std::fs::read(format!("{dir}/{}.diff", case.name)).unwrap();
+            let data = fixture_data(case.len.min(40_000), case.seed);
+            for cut in [1, diff.len() / 3, diff.len().saturating_sub(1)] {
+                let _ = super::super::preflate::preflate_reencode(&diff[..cut.min(diff.len())], &data);
+            }
+            for _ in 0..40 {
+                let mut d = diff.clone();
+                for _ in 0..1 + rnd() % 4 {
+                    let i = rnd() as usize % d.len();
+                    d[i] ^= 1 << (rnd() % 8);
+                }
+                let _ = super::super::preflate::preflate_reencode(&d, &data);
+            }
+        }
+        for len in [1usize, 2, 7, 64, 600] {
+            for _ in 0..50 {
+                let d: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+                let data: Vec<u8> = (0..rnd() % 3000).map(|_| (rnd() % 7) as u8).collect();
+                let _ = super::super::preflate::preflate_reencode(&d, &data);
+            }
+        }
+    }
+
+    #[test]
+    fn preflate_rejects_wrong_size_and_garbage_diff() {
+        let data = b"abcabcabcabcabc-preflate".repeat(100);
+        let deflate = deflate_raw(&data, 6, 8);
+        assert!(restore_preflate(&data, b"\xff\xff\xff\xff", deflate.len()).is_err());
+    }
 }
+

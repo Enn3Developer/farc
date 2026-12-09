@@ -218,9 +218,11 @@ name = "farc-cls"
 version = "0.1.0"
 dependencies = [
  "farc-core",
+ "libc",
  "libloading",
  "serde",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -232,6 +234,7 @@ dependencies = [
  "lzma-rs",
  "serde",
  "thiserror",
+ "tracing",
  "zstd",
 ]
 

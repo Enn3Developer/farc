@@ -143,48 +143,299 @@ impl ExternalProcessCodec {
         Self { config, options }
     }
 
-    fn resolve_program(&self, raw_prog: &str) -> (PathBuf, WorkerRuntime) {
-        let candidate = self.options.base_dir.join(raw_prog);
-        let prog_path = if candidate.is_file() {
-            candidate
-        } else {
-            let exe_candidate = self.options.base_dir.join(format!("{raw_prog}.exe"));
-            if exe_candidate.is_file() {
-                exe_candidate
-            } else {
-                PathBuf::from(raw_prog)
-            }
+    /// Resolve the worker program named in `unpackcmd` against `base_dir`.
+    ///
+    /// `arc.ini` files are written for Windows: paths use `\` separators (`xt\xtool.exe`) and
+    /// rely on case-insensitive lookup. On Unix both are handled here, so the resolved path is an
+    /// existing absolute file and the worker does not depend on farc's current directory.
+    fn resolve_program(&self, raw_prog: &str) -> CoreResult<(PathBuf, WorkerRuntime)> {
+        let is_exe_name = |p: &Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         };
 
-        let is_exe = prog_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let found = resolve_in_dir(&self.options.base_dir, raw_prog).or_else(|| {
+            resolve_in_dir(&self.options.base_dir, &format!("{raw_prog}.exe"))
+        });
 
-        let runtime = if cfg!(windows) || !is_exe {
+        let prog_path = match found {
+            Some(p) => p,
+            // A `.exe` worker must ship with the repack: there is no PATH lookup under Wine.
+            None if cfg!(not(windows)) && is_exe_name(Path::new(&normalize_separators(raw_prog))) => {
+                return Err(FarcError::UnsupportedCodec(format!(
+                    "{}: worker '{raw_prog}' not found in plugin dir '{}'",
+                    self.config.name,
+                    self.options.base_dir.display()
+                )));
+            }
+            // Plain command name (e.g. `cat`, `srep`): let the OS search PATH.
+            None => PathBuf::from(normalize_separators(raw_prog)),
+        };
+
+        let runtime = if cfg!(windows) || !is_exe_name(&prog_path) {
             WorkerRuntime::Native
         } else {
             WorkerRuntime::Wine
         };
 
-        (prog_path, runtime)
+        Ok((prog_path, runtime))
     }
 
     fn build_command(&self, prog_path: &Path, runtime: WorkerRuntime, args: &[String]) -> Command {
-        match runtime {
-            WorkerRuntime::Native => {
-                let mut cmd = Command::new(prog_path);
-                cmd.args(args);
-                cmd
-            }
+        let mut cmd = match runtime {
+            WorkerRuntime::Native => Command::new(prog_path),
             WorkerRuntime::Wine => {
                 let mut cmd = Command::new(&self.options.wine_bin);
                 cmd.env("WINEDEBUG", "-all");
                 cmd.arg(prog_path);
-                cmd.args(args);
                 cmd
             }
+        };
+        cmd.args(args);
+        // Workers resolve sidecar files (DLLs, configs, sub-tools) relative to their own folder.
+        cmd.current_dir(&self.options.base_dir);
+        // Own process group, so `kill_worker` also reaches helpers a wrapper may have spawned.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        tracing::debug!(
+            codec = %self.config.name,
+            ?runtime,
+            program = %prog_path.display(),
+            ?args,
+            cwd = %self.options.base_dir.display(),
+            "spawning external worker"
+        );
+        cmd
+    }
+
+    fn worker_failed(&self, status: std::process::ExitStatus, stderr: &[u8]) -> FarcError {
+        let tail = stderr_tail(stderr);
+        tracing::debug!(codec = %self.config.name, %status, stderr = %tail, "external worker failed");
+        FarcError::CorruptedBlock {
+            offset: 0,
+            reason: if tail.is_empty() {
+                format!("external codec '{}' exited with {status} (no stderr output)", self.config.name)
+            } else {
+                format!("external codec '{}' exited with {status}: {tail}", self.config.name)
+            },
         }
+    }
+}
+
+/// Forcefully stop a worker and everything in its process group (Unix), so no orphan keeps
+/// running or keeps farc's pipes open.
+fn kill_worker(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            // SAFETY: plain syscall; a negative pid targets the worker's own process group,
+            // created by `process_group(0)` at spawn time.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worker pipe I/O that does not rely on EOF.
+//
+// A pipe only reports EOF once *every* process holding the other end has closed it. Wine breaks
+// that assumption: the first Wine worker starts `wineserver`, which inherits the worker's stdio
+// and keeps those pipe ends open for as long as any Wine process runs (e.g. the next `xt3` stage).
+// Waiting for EOF there hangs forever, so the worker is considered finished once it has *exited*
+// and its pipes are drained. Writes to stdin are non-blocking for the same reason.
+// ---------------------------------------------------------------------------------------------
+
+/// Poll interval while waiting on worker pipes.
+const PIPE_POLL_MS: i32 = 50;
+/// Upper bound of buffered worker stderr (only the tail is ever reported).
+const STDERR_KEEP: usize = 64 * 1024;
+
+#[cfg(unix)]
+trait PipeFd: std::os::fd::AsRawFd {}
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> PipeFd for T {}
+#[cfg(not(unix))]
+trait PipeFd {}
+#[cfg(not(unix))]
+impl<T> PipeFd for T {}
+
+/// Wait up to [`PIPE_POLL_MS`] for `events` on `fd`; `true` when ready (including HUP/ERR).
+#[cfg(unix)]
+fn poll_pipe(fd: &impl std::os::fd::AsRawFd, events: libc::c_short) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, PIPE_POLL_MS) };
+        if rc >= 0 {
+            return Ok(rc > 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Read the next chunk of worker output. `Ok(0)` means the stream is complete: either real EOF,
+/// or the worker has exited and nothing is left queued in the pipe.
+fn read_worker_pipe<R: Read + PipeFd>(
+    pipe: &mut R,
+    buf: &mut [u8],
+    exited: &AtomicBool,
+) -> io::Result<usize> {
+    loop {
+        #[cfg(unix)]
+        {
+            // Sample the flag *before* polling: whatever the worker wrote before exiting is
+            // already queued, so "exited, then empty poll" really means the stream is done.
+            let gone = exited.load(Ordering::Acquire);
+            if !poll_pipe(pipe, libc::POLLIN)? {
+                if gone {
+                    return Ok(0);
+                }
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = exited;
+        match pipe.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
+/// Write `data` to the worker's stdin. Returns `Ok(false)` when the worker is gone and will
+/// never read again (exited or closed stdin); the caller then stops feeding it.
+fn write_worker_pipe<W: Write + PipeFd>(
+    pipe: &mut W,
+    data: &[u8],
+    exited: &AtomicBool,
+) -> io::Result<bool> {
+    let mut off = 0;
+    while off < data.len() {
+        match pipe.write(&data[off..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if exited.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                #[cfg(unix)]
+                poll_pipe(pipe, libc::POLLOUT)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Make the worker's stdin non-blocking so a full pipe never parks the feeding thread.
+#[cfg(unix)]
+fn set_nonblocking(fd: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: fcntl on a pipe fd we own.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Collect worker stderr until it is complete, keeping only the last [`STDERR_KEEP`] bytes.
+fn collect_worker_stderr<R: Read + PipeFd>(mut pipe: R, exited: &AtomicBool) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    while let Ok(n) = read_worker_pipe(&mut pipe, &mut buf, exited) {
+        if n == 0 {
+            break;
+        }
+        kept.extend_from_slice(&buf[..n]);
+        if kept.len() > STDERR_KEEP {
+            kept.drain(..kept.len() - STDERR_KEEP);
+        }
+    }
+    kept
+}
+
+/// Record whether the worker has exited (non-blocking).
+fn note_worker_exit(child: &mut std::process::Child, exited: &AtomicBool) {
+    if !exited.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(Some(_))) {
+        exited.store(true, Ordering::Release);
+    }
+}
+
+/// Convert Windows `\` separators from `arc.ini` to the host separator.
+fn normalize_separators(raw: &str) -> String {
+    if cfg!(windows) {
+        raw.to_string()
+    } else {
+        raw.replace('\\', "/")
+    }
+}
+
+/// Find `rel` (an `arc.ini`-style relative path) inside `dir`, matching each path component
+/// case-insensitively like Windows does. Returns an absolute path to an existing file.
+fn resolve_in_dir(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = normalize_separators(rel);
+    let rel_path = Path::new(&rel);
+    if rel_path.is_absolute() {
+        return rel_path.is_file().then(|| rel_path.to_path_buf());
+    }
+
+    let exact = dir.join(rel_path);
+    let found = if exact.is_file() {
+        exact
+    } else {
+        let mut cur = dir.to_path_buf();
+        for comp in rel_path.components() {
+            let std::path::Component::Normal(name) = comp else {
+                return None;
+            };
+            let direct = cur.join(name);
+            if direct.exists() {
+                cur = direct;
+                continue;
+            }
+            let wanted = name.to_str()?.to_ascii_lowercase();
+            let hit = fs::read_dir(&cur).ok()?.flatten().find(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+            })?;
+            cur = hit.path();
+        }
+        if !cur.is_file() {
+            return None;
+        }
+        cur
+    };
+    // `absolute`, not `canonicalize`: keep symlinked worker names as written.
+    Some(std::path::absolute(&found).unwrap_or(found))
+}
+
+/// Last few KiB of a worker's stderr, decoded lossily (Wine workers often emit CP-1252 text).
+fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX_TAIL: usize = 4096;
+    let start = stderr.len().saturating_sub(MAX_TAIL);
+    let text = String::from_utf8_lossy(&stderr[start..]);
+    let text = text.trim();
+    if start > 0 {
+        format!("...{text}")
+    } else {
+        text.to_string()
     }
 }
 
@@ -221,7 +472,7 @@ impl CodecDecoder for ExternalProcessCodec {
             return Err(FarcError::UnsupportedCodec(self.config.name.clone()));
         }
 
-        let (prog_path, runtime) = self.resolve_program(&raw_tokens[0]);
+        let (prog_path, runtime) = self.resolve_program(&raw_tokens[0])?;
         let uses_packed_file = unpack_cmd.contains("$$arcpackedfile$$");
         let uses_data_file = unpack_cmd.contains("$$arcdatafile$$");
         let uses_temp_files = uses_packed_file || uses_data_file;
@@ -256,28 +507,24 @@ impl CodecDecoder for ExternalProcessCodec {
 
             let mut child_stdin = child.stdin.take().unwrap();
             let mut child_stdout = child.stdout.take().unwrap();
-            let mut child_stderr = child.stderr.take().unwrap();
+            let child_stderr = child.stderr.take().unwrap();
+            #[cfg(unix)]
+            set_nonblocking(&child_stdin)?;
+            // Set once the worker process has exited; pipe I/O then stops waiting for EOF.
+            let exited = AtomicBool::new(false);
 
             let written_res: CoreResult<u64> = std::thread::scope(|scope| {
-                // Drain stderr in background so worker never deadlocks on stderr pipe.
-                let stderr_handle = scope.spawn(move || {
-                    let mut err_text = String::new();
-                    let _ = child_stderr.read_to_string(&mut err_text);
-                    err_text
-                });
+                let exited = &exited;
+                // Drain stderr in background so the worker never blocks on a full stderr pipe.
+                let stderr_handle = scope.spawn(move || collect_worker_stderr(child_stderr, exited));
 
-                // Copy child_stdout -> output on a worker thread? Wait: `output` is not Send,
-                // so we copy `input -> child_stdin` on the current thread? No, `input` isn't Send
-                // either — buffer in chunks using a background stdout reader thread that returns
-                // chunks via channel so both pipes stay concurrently drained with zero deadlock!
+                // `input`/`output` are not `Send`, so the current thread pumps them while two
+                // helper threads move bytes into the worker's stdin and out of its stdout.
                 let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
                 let stdin_handle = scope.spawn(move || -> io::Result<()> {
                     while let Ok(chunk) = in_rx.recv() {
-                        if let Err(e) = child_stdin.write_all(&chunk) {
-                            if e.kind() == io::ErrorKind::BrokenPipe {
-                                break;
-                            }
-                            return Err(e);
+                        if !write_worker_pipe(&mut child_stdin, &chunk, exited)? {
+                            break;
                         }
                     }
                     drop(child_stdin);
@@ -288,7 +535,7 @@ impl CodecDecoder for ExternalProcessCodec {
                 let stdout_handle = scope.spawn(move || {
                     let mut buf = vec![0u8; 256 * 1024];
                     loop {
-                        match child_stdout.read(&mut buf) {
+                        match read_worker_pipe(&mut child_stdout, &mut buf, exited) {
                             Ok(0) => break,
                             Ok(n) => {
                                 if out_tx.send(Ok(buf[..n].to_vec())).is_err() {
@@ -303,96 +550,101 @@ impl CodecDecoder for ExternalProcessCodec {
                     }
                 });
 
-                let mut in_buf = vec![0u8; 256 * 1024];
-                let mut total_written = 0u64;
-                let mut pending_in: Option<Vec<u8>> = None;
-                let mut input_eof = false;
+                // Pump input -> worker stdin and worker stdout -> output. Every early exit (cancel,
+                // downstream closed, upstream read error) goes through the single exit point below,
+                // which kills the worker *before* the scope joins the pump threads: a worker that
+                // stopped reading (Wine ignores EPIPE and sleeps) would otherwise block forever.
+                let child_ref = &mut child;
+                let pump = || -> CoreResult<u64> {
+                    let in_tx = in_tx;
+                    let out_rx = out_rx;
+                    let child = child_ref;
+                    let mut in_buf = vec![0u8; 256 * 1024];
+                    let mut total_written = 0u64;
+                    let mut pending_in: Option<Vec<u8>> = None;
+                    let mut input_eof = false;
 
-                while !input_eof || pending_in.is_some() {
-                    if is_cancelled(&self.options.cancel) {
-                        drop(in_tx);
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdin_handle.join();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
-                        return Err(FarcError::Cancelled);
-                    }
-
-                    // Always drain any ready output chunks first so stdout never stalls.
-                    while let Ok(chunk_res) = out_rx.try_recv() {
-                        let chunk = chunk_res?;
-                        output.write_all(&chunk)?;
-                        total_written += chunk.len() as u64;
-                    }
-
-                    if pending_in.is_none() && !input_eof {
-                        let n = input.read(&mut in_buf)?;
-                        if n == 0 {
-                            input_eof = true;
-                        } else {
-                            pending_in = Some(in_buf[..n].to_vec());
+                    while !input_eof || pending_in.is_some() {
+                        if is_cancelled(&self.options.cancel) {
+                            return Err(FarcError::Cancelled);
                         }
-                    }
+                        note_worker_exit(child, exited);
 
-                    if let Some(chunk) = pending_in.take() {
-                        match in_tx.try_send(chunk) {
-                            Ok(()) => {}
-                            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                                pending_in = Some(returned);
-                                // Wait briefly for downstream output so we never busy-spin or deadlock.
-                                match out_rx.recv_timeout(std::time::Duration::from_millis(2)) {
-                                    Ok(chunk_res) => {
-                                        let out_chunk = chunk_res?;
-                                        output.write_all(&out_chunk)?;
-                                        total_written += out_chunk.len() as u64;
-                                    }
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                                }
-                            }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                break;
-                            }
-                        }
-                    }
-                }
-                drop(in_tx);
-
-                loop {
-                    if is_cancelled(&self.options.cancel) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdin_handle.join();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
-                        return Err(FarcError::Cancelled);
-                    }
-                    match out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                        Ok(chunk_res) => {
+                        // Always drain any ready output chunks first so stdout never stalls.
+                        while let Ok(chunk_res) = out_rx.try_recv() {
                             let chunk = chunk_res?;
                             output.write_all(&chunk)?;
                             total_written += chunk.len() as u64;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
 
+                        if pending_in.is_none() && !input_eof {
+                            let n = input.read(&mut in_buf)?;
+                            if n == 0 {
+                                input_eof = true;
+                            } else {
+                                pending_in = Some(in_buf[..n].to_vec());
+                            }
+                        }
+
+                        if let Some(chunk) = pending_in.take() {
+                            match in_tx.try_send(chunk) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                                    pending_in = Some(returned);
+                                    // Wait briefly for output so we never busy-spin or deadlock.
+                                    match out_rx.recv_timeout(std::time::Duration::from_millis(2)) {
+                                        Ok(chunk_res) => {
+                                            let out_chunk = chunk_res?;
+                                            output.write_all(&out_chunk)?;
+                                            total_written += out_chunk.len() as u64;
+                                        }
+                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                                // Worker stopped reading stdin (exited): stop feeding, collect status.
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                            }
+                        }
+                    }
+                    drop(in_tx);
+
+                    loop {
+                        if is_cancelled(&self.options.cancel) {
+                            return Err(FarcError::Cancelled);
+                        }
+                        note_worker_exit(child, exited);
+                        match out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok(chunk_res) => {
+                                let chunk = chunk_res?;
+                                output.write_all(&chunk)?;
+                                total_written += chunk.len() as u64;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    Ok(total_written)
+                };
+                let pump_res = pump();
+
+                if let Err(ref e) = pump_res {
+                    tracing::debug!(codec = %self.config.name, error = %e, "killing external worker after pipeline error");
+                    kill_worker(&mut child);
+                }
+                // Reap first, then flag the exit so the pipe threads stop waiting for an EOF that
+                // a surviving `wineserver` may never deliver.
+                let status = child.wait();
+                exited.store(true, Ordering::Release);
                 let _ = stdin_handle.join();
                 let _ = stdout_handle.join();
-                let stderr_text = stderr_handle.join().unwrap_or_default();
-                let status = child.wait()?;
+                let stderr_bytes = stderr_handle.join().unwrap_or_default();
+                let total_written = pump_res?;
+                let status = status?;
                 if !status.success() {
-                    return Err(FarcError::CorruptedBlock {
-                        offset: 0,
-                        reason: format!(
-                            "external codec '{}' exited with {status}: {}",
-                            self.config.name,
-                            stderr_text.trim()
-                        ),
-                    });
+                    return Err(self.worker_failed(status, &stderr_bytes));
                 }
+                tracing::debug!(codec = %self.config.name, bytes_out = total_written, "external worker finished");
 
                 Ok(total_written)
             });
@@ -428,9 +680,9 @@ impl CodecDecoder for ExternalProcessCodec {
                 .collect();
 
             let mut cmd = self.build_command(&prog_path, runtime, &args);
-            cmd.current_dir(&self.options.base_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
+            // stdout is not consumed in temp-file mode: piping it would block a chatty worker.
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped());
 
             let mut child = cmd.spawn().map_err(|e| FarcError::CorruptedBlock {
@@ -442,36 +694,38 @@ impl CodecDecoder for ExternalProcessCodec {
                 ),
             })?;
 
-            let mut child_stderr = child.stderr.take().unwrap();
-            let stderr_thread = std::thread::spawn(move || {
-                let mut err = String::new();
-                let _ = child_stderr.read_to_string(&mut err);
-                err
-            });
+            let child_stderr = child.stderr.take().unwrap();
+            let exited = Arc::new(AtomicBool::new(false));
+            let stderr_thread = {
+                let exited = Arc::clone(&exited);
+                std::thread::spawn(move || collect_worker_stderr(child_stderr, &exited))
+            };
 
             let status = loop {
                 if is_cancelled(&self.options.cancel) {
-                    let _ = child.kill();
+                    kill_worker(&mut child);
                     let _ = child.wait();
+                    exited.store(true, Ordering::Release);
                     let _ = stderr_thread.join();
                     return Err(FarcError::Cancelled);
                 }
-                if let Some(st) = child.try_wait()? {
-                    break st;
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(e) => {
+                        kill_worker(&mut child);
+                        let _ = child.wait();
+                        exited.store(true, Ordering::Release);
+                        let _ = stderr_thread.join();
+                        return Err(e.into());
+                    }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
             };
+            exited.store(true, Ordering::Release);
 
-            let err_msg = stderr_thread.join().unwrap_or_default();
+            let err_bytes = stderr_thread.join().unwrap_or_default();
             if !status.success() {
-                return Err(FarcError::CorruptedBlock {
-                    offset: 0,
-                    reason: format!(
-                        "external codec '{}' exited with {status}: {}",
-                        self.config.name,
-                        err_msg.trim()
-                    ),
-                });
+                return Err(self.worker_failed(status, &err_bytes));
             }
 
             let f = File::open(&data_file)?;
@@ -702,6 +956,175 @@ unpackcmd = cat <stdin> <stdout>
 
         assert_eq!(written, payload.len() as u64);
         assert_eq!(output, payload);
+    }
+
+    #[cfg(unix)]
+    fn temp_plugin_dir(tag: &str) -> TempDirGuard {
+        TempDirGuard::create(&format!("test_{tag}")).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn codec_from_ini(ini: &str, base_dir: &Path) -> Arc<dyn CodecDecoder> {
+        let configs = parse_arc_ini(ini).unwrap();
+        let name = configs.keys().next().unwrap().clone();
+        let mut registry = CodecRegistry::with_builtins();
+        let opts = WorkerOptions {
+            base_dir: base_dir.to_path_buf(),
+            ..WorkerOptions::default()
+        };
+        register_external_codecs(&mut registry, configs, &opts, false);
+        registry.get(&name).unwrap()
+    }
+
+    /// `arc.ini` written for Windows: `\` separators, different letter case, and a worker that
+    /// needs its own folder as cwd. Must work regardless of farc's current directory.
+    #[cfg(unix)]
+    #[test]
+    fn resolves_windows_style_worker_path_and_runs_in_plugin_dir() {
+        let dir = temp_plugin_dir("winpath");
+        fs::create_dir_all(dir.path().join("xt")).unwrap();
+        // Symlink to /bin/sh instead of writing an executable: writing+exec'ing a fresh file
+        // races with fork() in parallel tests (ETXTBSY).
+        std::os::unix::fs::symlink("/bin/sh", dir.path().join("xt/tool.sh")).unwrap();
+        fs::write(dir.path().join("marker"), b"").unwrap();
+
+        // Fails unless cwd is the plugin dir (where `marker` lives), like xtool loading its DLLs.
+        let ini = "[External compressor:xtest]\n\
+                   unpackcmd = XT\\Tool.sh -c \"[ -f marker ] || exit 7; cat\" <stdin> <stdout>\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let payload = b"routed through a backslash, case-mismatched worker path";
+        let mut output = Vec::new();
+        let written = codec
+            .decode(&mut Cursor::new(payload.as_slice()), &mut output, &[], None)
+            .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(output, payload);
+
+        let resolved = resolve_in_dir(dir.path(), "XT\\Tool.sh").unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("xt/tool.sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_exe_worker_is_reported_before_spawning() {
+        let dir = temp_plugin_dir("missing");
+        let ini = "[External compressor:xt_ext]\nunpackcmd = xt\\xtool.exe d - - <stdin> <stdout>\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let err = codec
+            .decode(&mut Cursor::new(&b"data"[..]), &mut Vec::new(), &[], None)
+            .unwrap_err();
+        assert!(matches!(err, FarcError::UnsupportedCodec(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("xt\\xtool.exe") && msg.contains("not found"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_streaming_worker_reports_exit_code_and_stderr() {
+        let dir = temp_plugin_dir("failing");
+        let ini = "[External compressor:boom]\n\
+                   unpackcmd = sh -c \"echo 'cannot open input' >&2; exit 53\" <stdin> <stdout>\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let big = vec![0u8; 4 * 1024 * 1024]; // larger than a pipe buffer: exercises BrokenPipe
+        let err = codec
+            .decode(&mut Cursor::new(big.as_slice()), &mut Vec::new(), &[], None)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("'boom'") && msg.contains("53"), "{msg}");
+        assert!(msg.contains("cannot open input"), "{msg}");
+    }
+
+    /// Regression: downstream stage fails while the worker has stopped reading but is still
+    /// alive (xtool under Wine sleeps instead of dying on EPIPE). farc used to return from the
+    /// pump without killing the worker and then block forever joining the stdin thread.
+    #[cfg(unix)]
+    #[test]
+    fn downstream_failure_kills_stalled_worker_instead_of_hanging() {
+        struct ClosedDownstream;
+        impl Write for ClosedDownstream {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "downstream stage closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_plugin_dir("stalled");
+        // Copies a little, then lingers in a grandchild without reading stdin or exiting.
+        let ini = "[External compressor:stall]\n\
+                   unpackcmd = sh -c \"head -c 1000; sleep 1000\" <stdin> <stdout>\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let big = vec![7u8; 8 * 1024 * 1024];
+            let res = codec.decode(&mut Cursor::new(big.as_slice()), &mut ClosedDownstream, &[], None);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("external codec hung after downstream failure (worker not killed)");
+        let msg = res.unwrap_err();
+        assert!(msg.contains("downstream stage closed"), "{msg}");
+    }
+
+    /// Regression: the first Wine worker starts `wineserver`, which inherits the worker's stdio
+    /// and keeps the pipes open after the worker exits. farc waited for an EOF that never came
+    /// (observed on fg-01: `xt` finished, `xt3azp` then starved forever). A detached lingering
+    /// grandchild reproduces it without Wine.
+    #[cfg(unix)]
+    #[test]
+    fn worker_exit_completes_stream_even_if_a_survivor_holds_stdio() {
+        let dir = temp_plugin_dir("survivor");
+        let ini = "[External compressor:linger]\n\
+                   unpackcmd = sh -c \"head -c 100; setsid sleep 5 & exit 0\" <stdin> <stdout>\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let started = std::time::Instant::now();
+        let input = vec![b'z'; 1024 * 1024];
+        let mut output = Vec::new();
+        let written = codec
+            .decode(&mut Cursor::new(input.as_slice()), &mut output, &[], None)
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(written, 100);
+        assert_eq!(output, vec![b'z'; 100]);
+        assert!(elapsed < std::time::Duration::from_secs(3), "waited for survivor EOF: {elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tempfile_worker_exit_completes_even_if_a_survivor_holds_stderr() {
+        let dir = temp_plugin_dir("survivor_tmp");
+        let ini = "[External compressor:lingertmp]\n\
+                   unpackcmd = sh -c \"cp $$arcpackedfile$$.tmp $$arcdatafile$$.tmp; setsid sleep 5 & exit 0\"\n";
+        let codec = codec_from_ini(ini, dir.path());
+
+        let started = std::time::Instant::now();
+        let payload = b"temp-file worker whose helper outlives it";
+        let mut output = Vec::new();
+        codec
+            .decode(&mut Cursor::new(payload.as_slice()), &mut output, &[], None)
+            .unwrap();
+        assert_eq!(output, payload);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn stderr_tail_is_lossy_and_bounded() {
+        assert_eq!(stderr_tail(b"  plain error \n"), "plain error");
+        // CP-1252 bytes from Wine must not wipe out the message.
+        assert!(stderr_tail(b"Fehler: Datei \xe4ffnen").contains("Fehler: Datei"));
+        let huge = vec![b'x'; 10_000];
+        let tail = stderr_tail(&huge);
+        assert!(tail.starts_with("...") && tail.len() <= 4096 + 3);
     }
 
     #[cfg(unix)]

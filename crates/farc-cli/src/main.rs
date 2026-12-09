@@ -155,7 +155,7 @@ fn format_bytes(bytes: u64) -> String {
 /// - `130`: cancelled by SIGINT / SIGTERM
 fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
     if let Some(farc_err) = err.downcast_ref::<FarcError>() {
-        return match farc_err {
+        return match farc_err.root_cause() {
             FarcError::CrcMismatch { .. }
             | FarcError::CorruptedBlock { .. }
             | FarcError::InvalidSignature
@@ -166,6 +166,7 @@ fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
             }
             FarcError::Cancelled => ExitCode::from(130),
             FarcError::Io(_) => ExitCode::from(1),
+            FarcError::Stage { .. } => unreachable!("root_cause() unwraps Stage"),
         };
     }
     ExitCode::FAILURE
