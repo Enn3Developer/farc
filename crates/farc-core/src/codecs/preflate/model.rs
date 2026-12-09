@@ -60,9 +60,32 @@ impl<'a> ArithDecoder<'a> {
             self.broken = true;
             return 0;
         }
-        let val = self.value.wrapping_sub(self.low) / step;
+        let diff = self.value.wrapping_sub(self.low);
+        // Fast path: SubModel sorts symbols by frequency so `n - 1` is by far the most common.
+        // Since `step * bounds[k] <= range <= 0x8000_0000`, `diff / step >= b` <=> `diff >= step * b`
+        // with zero hardware division!
+        if n >= 2 {
+            let b_last = bounds[n - 1];
+            let lo_last = step.wrapping_mul(b_last);
+            if diff >= lo_last {
+                self.high = self.low.wrapping_add(step.wrapping_mul(bounds[n])).wrapping_sub(1);
+                self.low = self.low.wrapping_add(lo_last);
+                if self.needs_normalization() {
+                    self.normalize();
+                }
+                return n - 1;
+            }
+            if n == 2 {
+                self.high = self.low.wrapping_add(lo_last).wrapping_sub(1);
+                if self.needs_normalization() {
+                    self.normalize();
+                }
+                return 0;
+            }
+        }
+        let val = diff / step;
         let mut result = 0;
-        let mut i = n;
+        let mut i = n - 1;
         while i > 1 {
             if val >= bounds[i - 1] {
                 result = i - 1;

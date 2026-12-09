@@ -220,7 +220,17 @@ impl<'a> Rans<'a> {
     #[inline(always)]
     fn renorm(&mut self) -> Result<()> {
         if self.state < RANS_L {
-            self.renorm_slow()?;
+            if self.pos + 4 <= self.data.len() && self.state != 0 {
+                let d: &[u8; 4] = self.data[self.pos..self.pos + 4].try_into().unwrap();
+                let mut i = 0usize;
+                while self.state < RANS_L {
+                    self.state = (self.state << 8) | (d[i] as u32);
+                    i += 1;
+                }
+                self.pos += i;
+            } else {
+                self.renorm_slow()?;
+            }
         }
         Ok(())
     }
@@ -415,29 +425,13 @@ impl<'a> Rans<'a> {
 
     #[inline(always)]
     fn find_sym<const N: usize>(cdf: &[u16], rem: u32) -> usize {
-        if N == 16 {
-            let mut s = 0usize;
-            if (cdf[s + 8] as u32) <= rem { s += 8; }
-            if (cdf[s + 4] as u32) <= rem { s += 4; }
-            if (cdf[s + 2] as u32) <= rem { s += 2; }
-            if (cdf[s + 1] as u32) <= rem { s += 1; }
-            s
-        } else if N == 32 {
-            let mut s = 0usize;
-            if (cdf[s + 16] as u32) <= rem { s += 16; }
-            if (cdf[s + 8] as u32) <= rem { s += 8; }
-            if (cdf[s + 4] as u32) <= rem { s += 4; }
-            if (cdf[s + 2] as u32) <= rem { s += 2; }
-            if (cdf[s + 1] as u32) <= rem { s += 1; }
-            s
-        } else {
-            let mut s = 0usize;
-            let slice = &cdf[1..N];
-            for &v in slice {
-                s += usize::from((v as u32) <= rem);
-            }
-            s
+        let rem16 = rem as u16;
+        let slice = &cdf[..N];
+        let mut s = 0usize;
+        for &v in slice {
+            s += usize::from(v <= rem16);
         }
+        s - 1
     }
 
     #[inline(always)]
@@ -540,10 +534,7 @@ impl<'a> Rans<'a> {
     pub(crate) fn dec_cdf16(&mut self, cdf: &mut [u16; 17], shift: u32) -> Result<usize> {
         let rem = self.state & 0x7fff;
         let q = self.state >> 15;
-        let mut s = 0usize;
-        while s < 15 && (cdf[s + 1] as u32) <= rem {
-            s += 1;
-        }
+        let s = Self::find_sym::<16>(cdf, rem);
         let lo = cdf[s] as u32;
         let hi = cdf[s + 1] as u32;
         self.state = q * (hi - lo) + (rem - lo);
@@ -556,10 +547,7 @@ impl<'a> Rans<'a> {
     pub(crate) fn dec_cdf8(&mut self, cdf: &mut [u16; 9], shift: u32) -> Result<usize> {
         let rem = self.state & 0x7fff;
         let q = self.state >> 15;
-        let mut s = 0usize;
-        while s < 7 && (cdf[s + 1] as u32) <= rem {
-            s += 1;
-        }
+        let s = Self::find_sym::<8>(cdf, rem);
         let lo = cdf[s] as u32;
         let hi = cdf[s + 1] as u32;
         self.state = q * (hi - lo) + (rem - lo);
@@ -1357,10 +1345,16 @@ impl CodecDecoder for LolzCodec {
         }
 
         // Streaming mtt1 worker pool: reader -> bounded work queue -> N workers -> ordered writer.
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 6);
+        let workers = std::env::var("FARC_LOLZ_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+            })
+            .clamp(1, 16);
 
         let mut total_written = 0u64;
         let (tx_work, rx_work) = mpsc::sync_channel::<(usize, Vec<u8>, Vec<u8>)>(workers);

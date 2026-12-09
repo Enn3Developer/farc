@@ -826,8 +826,10 @@ impl<'a> TokenPredictor<'a> {
             }
 
             // Main 8-wide vector scan (64 bytes = 1 AVX-512 register = 1 cache line) in reverse!
+            // Split into `best_len < 8` (masked) vs `best_len >= 8` (unmasked `v == target_h8`)
+            // so the dominant `best_len >= 8` path avoids both `vpandq` and inner branches.
             let mut c = chunks;
-            while c > 0 {
+            while c > 0 && best_len < 8 {
                 c -= 1;
                 let base_i = c * 8;
                 let h_blk: &[u64; 8] = rem_h8[base_i..base_i + 8].try_into().unwrap();
@@ -855,6 +857,35 @@ impl<'a> TokenPredictor<'a> {
                                         off = (best_len - 3) as usize;
                                         target4 = load32(d, input + off);
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while c > 0 {
+                c -= 1;
+                let base_i = c * 8;
+                let h_blk: &[u64; 8] = rem_h8[base_i..base_i + 8].try_into().unwrap();
+                let mut any = false;
+                for &v in h_blk {
+                    any |= v == target_h8;
+                }
+                if any {
+                    let p_blk: &[u16; 8] = rem_pos[base_i..base_i + 8].try_into().unwrap();
+                    for j in (0..8).rev() {
+                        if h_blk[j] == target_h8 {
+                            let m = base.wrapping_add(p_blk[j] as usize);
+                            if load32(d, m + off) == target4 {
+                                let ml = common(d, m, input, 8, max_len);
+                                if ml > best_len {
+                                    best_len = ml;
+                                    best_dist = (input - m) as u32;
+                                    if ml >= nice_len {
+                                        return Token::reference(best_len, best_dist);
+                                    }
+                                    off = (best_len - 3) as usize;
+                                    target4 = load32(d, input + off);
                                 }
                             }
                         }
