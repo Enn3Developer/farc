@@ -17,7 +17,7 @@ A blazingly fast, cross-platform **FreeArc (`.arc` / `.bin`)** unpacker and repa
 ## Highlights
 
 - **100% Native FitGirl Repack Pipeline**: built-in pure-Rust decoders for `lolz`/`magic2`, `rz`/`rzs`/`rzw`, `srep`, `xtool` (`XTL0` + **preflate**), `xt` (XTool 0.9 + **reflate**), `4x4`, `dispack070`, `exe`/`bcj`, `delta`, `lzma`, and `storing`.
-- **3.2x faster than the official FitGirl installer (and less RAM)**: unpacks a full **31.6 GB / 34,088-file** repack in **~6 minutes** with **11.94 GiB peak RSS** on a 6-core Ryzen 5 7600 — vs **19m 49s** and **14.68 GiB peak RSS** for FitGirl's `setup.exe` under Wine 11.23 (and **~38% faster** than a C++ `preflate_dll.dll` + `hif2raw_dll.dll` hybrid).
+- **3.2x faster than the official FitGirl installer (and less RAM)**: unpacks a full **31.6 GB / 34,088-file** repack in **~6 minutes** with **11.94 GiB peak RSS** on a 6-core Ryzen 5 7600 — vs **19m 49s** and **14.68 GiB peak RSS** for FitGirl's `setup.exe` under Wine 11.23.
 - **Full CRC-32 Verification**: auto-detects both standard IEEE 802.3 (`0xEDB88320`) and custom repack-fork polynomials (e.g. `0x0895171B`), verifying every extracted file.
 - **Multi-Threaded Streaming Pipeline**: bounded in-RAM inter-stage channels, dedicated disk writer thread, path-traversal protection, and optional SREP disk spillover (`--ram-limit-mb`).
 - **Headless & Script-Ready**: `--json`, `--json-events` (NDJSON), selective extraction (`--filter`, `--exclude`, `--skip-existing`), and standardized exit codes.
@@ -36,7 +36,6 @@ Full end-to-end extraction of a 4-volume FitGirl repack (**34,088 files, 31.6 GB
 | `fg-03.bin` | `srep:m3yf+dispack070+delta+rzs` | 517.13 MiB (5,229 files) | 6.3 s | ~82 MiB/s |
 | `fg-04.bin` | `srep:m3yf+dispack070+delta+rzs` | 7.71 MiB (9 files) | 0.11 s | ~70 MiB/s |
 | **Total (`farc`, Pure Rust)** | **All 4 volumes, zero Wine/DLLs** | **31.6 GB (34,088 files)** | **~6m 04s** | **11.94 GiB peak RSS** |
-| *Reference (`farc` C++ DLL hybrid)* | *`preflate_dll.dll` + `hif2raw_dll.dll`* | *31.6 GB* | *9m 46s (586 s)* | — |
 | *Reference (FitGirl `setup.exe`)* | *Inno Setup + `unarc.dll` (Wine 11.23 `/VERYSILENT`)* | *31.6 GB (34,085 files)* | *19m 49s (1,189 s)* | *14.68 GiB peak RSS* |
 
 ---
