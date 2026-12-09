@@ -1,0 +1,47 @@
+[package]
+name = "farc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+farc-core = { path = "../crates/farc-core" }
+
+[[bin]]
+name = "fuzz_open_archive"
+path = "fuzz_targets/fuzz_open_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_srep"
+path = "fuzz_targets/fuzz_srep.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lolz"
+path = "fuzz_targets/fuzz_lolz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rz"
+path = "fuzz_targets/fuzz_rz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_xtool"
+path = "fuzz_targets/fuzz_xtool.rs"
+test = false
+doc = false
+bench = false

@@ -336,13 +336,29 @@ impl XToolState {
 
     fn load_resources(r: &mut dyn Read) -> Result<()> {
         let count = read_i32_le(r)?;
+        if !(0..=65_536).contains(&count) {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: format!("invalid XTool resource count: {count}"),
+            });
+        }
+        let mut discard = [0u8; 8192];
         for _ in 0..count {
             let name_len = read_u8(r)? as usize;
-            let mut skip_name = vec![0u8; name_len];
-            r.read_exact(&mut skip_name)?;
-            let sz = read_i32_le(r)? as usize;
-            let mut skip_data = vec![0u8; sz];
-            r.read_exact(&mut skip_data)?;
+            r.read_exact(&mut discard[..name_len])?;
+            let sz = read_i32_le(r)?;
+            if sz < 0 {
+                return Err(FarcError::CorruptedBlock {
+                    offset: 0,
+                    reason: format!("negative XTool resource size: {sz}"),
+                });
+            }
+            let mut rem = sz as usize;
+            while rem > 0 {
+                let take = rem.min(discard.len());
+                r.read_exact(&mut discard[..take])?;
+                rem -= take;
+            }
         }
         Ok(())
     }
@@ -350,7 +366,13 @@ impl XToolState {
     /// Read the depth-0 dedup table (when present) and return the reader for the chunk stream.
     fn read_dd_table(&mut self, input: &mut dyn Read) -> Result<()> {
         let dd_count = read_u32_le(input)? as usize;
-        self.dd_entries.reserve(dd_count);
+        if dd_count > 32_000_000 {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: format!("unreasonable XTool dedup table count: {dd_count}"),
+            });
+        }
+        self.dd_entries.reserve(dd_count.min(65_536));
         for _ in 0..dd_count {
             let idx = read_i32_le(input)?;
             let cnt = read_i32_le(input)?;

@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "farc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -214,8 +214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "farc-c"
+version = "1.2.0"
+dependencies = [
+ "farc-core",
+ "serde_json",
+]
+
+[[package]]
 name = "farc-cls"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "farc-core",
  "libc",
@@ -227,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "farc-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "crc32fast",
  "libz-sys",

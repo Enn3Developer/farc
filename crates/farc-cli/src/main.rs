@@ -1,20 +1,42 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use farc_cls::{
     WorkerOptions, discover_plugins, parse_arc_ini, register_external_codecs,
     register_native_cls_plugins,
 };
 use farc_core::{
     CRC32_POLY_IEEE, CodecKind, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain,
-    OpenOptions, ProgressEvent, SrepCodec, extract_archive, open_archive_with_options,
+    OpenOptions, OverwriteMode, ProgressEvent, SCHEMA_VERSION, SrepCodec, discover_volumes,
+    extract_archive, open_archive_with_options,
 };
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOverwriteMode {
+    Always,
+    Skip,
+    Newer,
+    Error,
+}
+
+impl From<CliOverwriteMode> for OverwriteMode {
+    fn from(m: CliOverwriteMode) -> Self {
+        match m {
+            CliOverwriteMode::Always => OverwriteMode::Always,
+            CliOverwriteMode::Skip => OverwriteMode::Skip,
+            CliOverwriteMode::Newer => OverwriteMode::Newer,
+            CliOverwriteMode::Error => OverwriteMode::Error,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,11 +45,11 @@ use tracing_subscriber::EnvFilter;
     about = "Blazingly fast, headless, cross-platform FreeArc (.arc) unpacker"
 )]
 struct Cli {
-    /// Emit machine-readable JSON output to stdout.
+    /// Emit machine-readable JSON output to stdout (versioned with schema_version: 1).
     #[arg(long, global = true)]
     json: bool,
 
-    /// Emit NDJSON progress events to stdout (ideal for launchers/GUIs).
+    /// Emit NDJSON progress events to stdout (versioned with schema_version: 1).
     #[arg(long, global = true)]
     json_events: bool,
 
@@ -86,10 +108,15 @@ enum Commands {
     /// List built-in native codecs and discovered external CLS plugins.
     Codecs,
 
-    /// Extract a FreeArc archive (headless-ready pipeline).
+    /// Extract one or more FreeArc archives (supports multi-volume sets and headless mode).
     Extract {
-        /// Path to the .arc / .bin archive file.
-        archive: PathBuf,
+        /// Path(s) to .arc / .bin archive file(s) (e.g. fg-01.bin or fg-*.bin).
+        #[arg(required = true)]
+        archives: Vec<PathBuf>,
+
+        /// Automatically discover and extract sequential sibling volumes (e.g. fg-01.bin -> fg-01..fg-04.bin).
+        #[arg(short = 'V', long = "auto-volumes")]
+        auto_volumes: bool,
 
         /// Destination output directory.
         #[arg(short = 'o', long = "output")]
@@ -119,6 +146,14 @@ enum Commands {
         #[arg(long)]
         skip_existing: bool,
 
+        /// Overwrite policy for existing files on disk (always, skip, newer, error).
+        #[arg(long, value_enum, default_value_t = CliOverwriteMode::Always)]
+        overwrite: CliOverwriteMode,
+
+        /// Do not restore file modification timestamps (mtime) from archive metadata.
+        #[arg(long = "no-preserve-mtime")]
+        no_preserve_mtime: bool,
+
         /// Inspect and plan the extraction pipeline without writing files.
         #[arg(long)]
         dry_run: bool,
@@ -126,10 +161,8 @@ enum Commands {
 }
 
 fn emit_event(event: &ProgressEvent, json_events: bool) {
-    if json_events {
-        if let Ok(line) = serde_json::to_string(event) {
-            println!("{line}");
-        }
+    if json_events && let Ok(line) = serde_json::to_string(&event.versioned()) {
+        println!("{line}");
     }
 }
 
@@ -171,6 +204,23 @@ fn exit_code_for_error(err: &(dyn std::error::Error + 'static)) -> ExitCode {
         };
     }
     ExitCode::FAILURE
+}
+
+fn expand_volume_list(inputs: Vec<PathBuf>, auto_volumes: bool) -> Vec<PathBuf> {
+    if !auto_volumes {
+        return inputs;
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for path in inputs {
+        for vol in discover_volumes(&path) {
+            let key = std::fs::canonicalize(&vol).unwrap_or_else(|_| vol.clone());
+            if seen.insert(key) {
+                out.push(vol);
+            }
+        }
+    }
+    out
 }
 
 fn main() -> ExitCode {
@@ -248,7 +298,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&meta)?);
+                let mut val = serde_json::to_value(&meta)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("schema_version".to_string(), serde_json::json!(SCHEMA_VERSION));
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 let ratio = if meta.total_orig_size > 0 {
                     (meta.total_comp_size as f64 / meta.total_orig_size as f64) * 100.0
@@ -256,8 +310,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     0.0
                 };
                 println!("Archive:      {}", archive.display());
-                println!("Archive size: {} ({} bytes)", format_bytes(meta.archive_size), meta.archive_size);
-                println!("SFX offset:   {:#x}", meta.sfx_size);
+                println!("Size:         {}", format_bytes(meta.archive_size));
+                if meta.sfx_size > 0 {
+                    println!("SFX stub:     {}", format_bytes(meta.sfx_size));
+                }
                 match meta.crc_poly {
                     Some(p) if p == CRC32_POLY_IEEE => println!("CRC-32 poly:  {p:#010x} (IEEE 802.3)"),
                     Some(p) => println!("CRC-32 poly:  {p:#010x} (custom repack)"),
@@ -309,7 +365,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(entries)?);
+                let payload = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "archive": archive,
+                    "total_files": meta.files.len(),
+                    "entries": entries,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 for f in entries {
                     let kind = if f.is_dir { "D" } else { "F" };
@@ -327,7 +389,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::ParseChain { chain } => {
             let parsed = MethodChain::parse(&chain)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&parsed)?);
+                let mut val = serde_json::to_value(&parsed)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("schema_version".to_string(), serde_json::json!(SCHEMA_VERSION));
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 println!("Compression order:   {parsed}");
                 let decomp: Vec<String> = parsed
@@ -345,7 +411,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&codecs)?);
+                let payload = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "codecs": codecs,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 for codec in &codecs {
                     println!(
@@ -357,7 +427,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Extract {
-            archive,
+            archives,
+            auto_volumes,
             output,
             threads,
             ram_limit_mb,
@@ -365,54 +436,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             filter,
             exclude,
             skip_existing,
+            overwrite,
+            no_preserve_mtime,
             dry_run,
         } => {
-            let file = File::open(&archive)?;
-            let mut reader = BufReader::with_capacity(256 * 1024, file);
-            let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
-
+            let volumes = expand_volume_list(archives, auto_volumes);
             let worker_threads = threads.unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
             });
-
-            emit_event(
-                &ProgressEvent::ArchiveOpened {
-                    path: archive.display().to_string(),
-                    archive_size: meta.archive_size,
-                    block_count: meta.data_blocks.len(),
-                },
-                cli.json_events,
-            );
-
-            if dry_run {
-                if cli.json {
-                    let plan = serde_json::json!({
-                        "archive": archive,
-                        "output": output,
-                        "threads": worker_threads,
-                        "ram_limit_mb": ram_limit_mb,
-                        "verify_crc": verify_crc,
-                        "dry_run": true,
-                        "data_blocks": meta.data_blocks,
-                        "total_files": meta.total_files,
-                        "total_orig_size": meta.total_orig_size,
-                    });
-                    println!("{}", serde_json::to_string_pretty(&plan)?);
-                } else if !cli.json_events {
-                    println!(
-                        "Dry run OK: {} -> {} ({} files, {} solid blocks, {} threads, verify_crc={})",
-                        archive.display(),
-                        output.display(),
-                        meta.total_files,
-                        meta.data_blocks.len(),
-                        worker_threads,
-                        verify_crc
-                    );
-                }
-                return Ok(());
-            }
 
             if let Some(limit_mb) = ram_limit_mb {
                 let is_native_srep = registry
@@ -426,6 +459,60 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            if dry_run {
+                let mut vol_plans = Vec::with_capacity(volumes.len());
+                let mut total_files = 0usize;
+                let mut total_orig_size = 0u64;
+                for archive in &volumes {
+                    let file = File::open(archive)?;
+                    let mut reader = BufReader::with_capacity(256 * 1024, file);
+                    let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+                    emit_event(
+                        &ProgressEvent::ArchiveOpened {
+                            path: archive.display().to_string(),
+                            archive_size: meta.archive_size,
+                            block_count: meta.data_blocks.len(),
+                        },
+                        cli.json_events,
+                    );
+                    total_files += meta.total_files;
+                    total_orig_size += meta.total_orig_size;
+                    if !cli.json && !cli.json_events {
+                        println!(
+                            "Dry run OK: {} -> {} ({} files, {} solid blocks, {} threads, verify_crc={})",
+                            archive.display(),
+                            output.display(),
+                            meta.total_files,
+                            meta.data_blocks.len(),
+                            worker_threads,
+                            verify_crc
+                        );
+                    }
+                    vol_plans.push(serde_json::json!({
+                        "archive": archive,
+                        "data_blocks": meta.data_blocks,
+                        "total_files": meta.total_files,
+                        "total_orig_size": meta.total_orig_size,
+                    }));
+                }
+                if cli.json {
+                    let plan = serde_json::json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "archive": volumes.first(),
+                        "volumes": vol_plans,
+                        "output": output,
+                        "threads": worker_threads,
+                        "ram_limit_mb": ram_limit_mb,
+                        "verify_crc": verify_crc,
+                        "dry_run": true,
+                        "total_files": total_files,
+                        "total_orig_size": total_orig_size,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                }
+                return Ok(());
+            }
+
             let extract_opts = ExtractOptions {
                 output_dir: output.clone(),
                 threads: worker_threads,
@@ -434,53 +521,104 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 include_globs: filter,
                 exclude_globs: exclude,
                 skip_existing,
+                overwrite: overwrite.into(),
+                preserve_mtime: !no_preserve_mtime,
                 cancel: Some(Arc::clone(&cancel_flag)),
             };
 
-            let json_events = cli.json_events;
-            match extract_archive(&mut reader, &meta, &registry, &extract_opts, |ev| {
-                emit_event(&ev, json_events);
-            }) {
-                Ok(report) => {
-                    if cli.json {
-                        let summary = serde_json::json!({
+            let overall_start = Instant::now();
+            let mut total_files_extracted = 0usize;
+            let mut total_files_skipped = 0usize;
+            let mut total_dirs_created = 0usize;
+            let mut total_bytes_written = 0u64;
+            let mut volume_summaries = Vec::with_capacity(volumes.len());
+
+            for archive in &volumes {
+                let file = File::open(archive)?;
+                let mut reader = BufReader::with_capacity(256 * 1024, file);
+                let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+
+                emit_event(
+                    &ProgressEvent::ArchiveOpened {
+                        path: archive.display().to_string(),
+                        archive_size: meta.archive_size,
+                        block_count: meta.data_blocks.len(),
+                    },
+                    cli.json_events,
+                );
+
+                let json_events = cli.json_events;
+                match extract_archive(&mut reader, &meta, &registry, &extract_opts, |ev| {
+                    emit_event(&ev, json_events);
+                }) {
+                    Ok(report) => {
+                        total_files_extracted += report.files_extracted;
+                        total_files_skipped += report.files_skipped;
+                        total_dirs_created += report.dirs_created;
+                        total_bytes_written += report.total_bytes_written;
+                        volume_summaries.push(serde_json::json!({
                             "archive": archive,
-                            "output": output,
                             "files_extracted": report.files_extracted,
                             "files_skipped": report.files_skipped,
                             "dirs_created": report.dirs_created,
                             "total_bytes_written": report.total_bytes_written,
                             "elapsed_ms": report.elapsed_ms,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&summary)?);
-                    } else if !cli.json_events {
-                        let mb_s = if report.elapsed_ms > 0 {
-                            (report.total_bytes_written as f64 / (1024.0 * 1024.0))
-                                / (report.elapsed_ms as f64 / 1000.0)
-                        } else {
-                            0.0
-                        };
-                        println!(
-                            "Extracted {} files ({} skipped, {} dirs, {}) in {} ms ({:.1} MiB/s) -> {}",
-                            report.files_extracted,
-                            report.files_skipped,
-                            report.dirs_created,
-                            format_bytes(report.total_bytes_written),
-                            report.elapsed_ms,
-                            mb_s,
-                            output.display()
+                        }));
+                        if !cli.json && !cli.json_events && volumes.len() > 1 {
+                            println!(
+                                "[{}] Extracted {} files ({} skipped, {} dirs, {}) in {} ms",
+                                archive.display(),
+                                report.files_extracted,
+                                report.files_skipped,
+                                report.dirs_created,
+                                format_bytes(report.total_bytes_written),
+                                report.elapsed_ms,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &ProgressEvent::Failed {
+                                error: err.to_string(),
+                            },
+                            cli.json_events,
                         );
+                        return Err(err.into());
                     }
                 }
-                Err(err) => {
-                    emit_event(
-                        &ProgressEvent::Failed {
-                            error: err.to_string(),
-                        },
-                        cli.json_events,
-                    );
-                    return Err(err.into());
-                }
+            }
+
+            let total_elapsed_ms = overall_start.elapsed().as_millis() as u64;
+            if cli.json {
+                let summary = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "archive": volumes.first(),
+                    "volumes": volume_summaries,
+                    "output": output,
+                    "files_extracted": total_files_extracted,
+                    "files_skipped": total_files_skipped,
+                    "dirs_created": total_dirs_created,
+                    "total_bytes_written": total_bytes_written,
+                    "elapsed_ms": total_elapsed_ms,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if !cli.json_events {
+                let mb_s = if total_elapsed_ms > 0 {
+                    (total_bytes_written as f64 / (1024.0 * 1024.0))
+                        / (total_elapsed_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                println!(
+                    "Extracted {} files ({} skipped, {} dirs, {}) in {} ms ({:.1} MiB/s) -> {}",
+                    total_files_extracted,
+                    total_files_skipped,
+                    total_dirs_created,
+                    format_bytes(total_bytes_written),
+                    total_elapsed_ms,
+                    mb_s,
+                    output.display()
+                );
             }
         }
     }

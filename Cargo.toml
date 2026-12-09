@@ -1,13 +1,15 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = [
     "crates/farc-core",
     "crates/farc-cls",
     "crates/farc-cli",
+    "crates/farc-c",
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Enn3Developer/farc"

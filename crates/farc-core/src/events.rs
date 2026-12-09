@@ -36,3 +36,24 @@ pub enum ProgressEvent {
         error: String,
     },
 }
+
+/// Current JSON / NDJSON schema version emitted by `farc` (`--json` / `--json-events`).
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Envelope wrapping a [`ProgressEvent`] with `"schema_version": 1` for NDJSON consumers.
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionedEvent<'a> {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub event: &'a ProgressEvent,
+}
+
+impl ProgressEvent {
+    /// Wrap this event in a versioned envelope (`"schema_version": 1`).
+    pub fn versioned(&self) -> VersionedEvent<'_> {
+        VersionedEvent {
+            schema_version: SCHEMA_VERSION,
+            event: self,
+        }
+    }
+}

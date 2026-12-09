@@ -14,7 +14,7 @@ Binary: `farc` (`crates/farc-cli`).
 | `list <ARCHIVE>` | List all files and directories (`-n <N>` to limit output, `0` = all) | `farc --json list -n 50 fg-01.bin` |
 | `parse-chain <CHAIN>` | Parse and validate a FreeArc method chain string | `farc --json parse-chain "xt3azp+xt+srep:m3yf+magic2"` |
 | `codecs` | List built-in native codecs and any discovered external CLS plugins | `farc --json codecs` |
-| `extract -o <DIR> <ARCHIVE>` | Extract archive with streaming multi-threaded pipeline | `farc --json-events extract -o ./out fg-01.bin` |
+| `extract -o <DIR> <ARCHIVES>...` | Extract one or more archives (supports multi-volume sets and `--auto-volumes`) | `farc --json-events extract -V -o ./out fg-01.bin` |
 
 ### Global Options
 
@@ -30,13 +30,16 @@ Binary: `farc` (`crates/farc-cli`).
 ### `extract` Options
 
 - `-o, --output <DIR>` — Destination directory (required).
+- `-V, --auto-volumes` — Automatically discover and extract sequential sibling volumes (e.g. `fg-01.bin` → `fg-01..fg-04.bin` or `archive.001..004`).
 - `-t, --threads <N>` — Max worker threads (defaults to logical CPU count).
 - `--ram-limit-mb <MIB>` — Soft RAM budget in MiB for SREP deduplication history (spills transparently to a temp file on disk when exceeded).
 - `--verify-crc` — Verify per-file CRC-32 checksums during extraction.
 - `--filter <GLOB>` — Include only matching paths (repeatable, e.g. `--filter "*.dll"`).
 - `--exclude <GLOB>` — Exclude matching paths (repeatable, e.g. `--exclude "*.bik"`).
 - `--skip-existing` — Skip writing files that already exist on disk with the expected size.
-- `--dry-run` — Validate container and plan extraction without writing files.
+- `--overwrite <MODE>` — Policy for existing files: `always` (default), `skip`, `newer`, or `error`.
+- `--no-preserve-mtime` — Do not restore archive modification timestamps (`mtime` is preserved by default).
+- `--dry-run` — Validate container(s) and plan extraction without writing files.
 
 ---
 
@@ -54,18 +57,18 @@ Always branch on the process exit code rather than scraping human text:
 | `4` | Unsupported or missing codec / missing external worker executable |
 | `130` | Cancelled by `SIGINT` / `SIGTERM` |
 
-### NDJSON Progress Events (`--json-events`)
+### NDJSON Progress Events (`--json-events`) & Versioned Schema
 
-When `--json-events` is passed, every line on `stdout` is a self-contained JSON object tagged by `"event"` (`snake_case`). Diagnostic logs (`RUST_LOG`) are always written to `stderr`.
+Every `--json` response and every `--json-events` NDJSON line includes `"schema_version": 1` (`farc_core::SCHEMA_VERSION`). When `--json-events` is passed, every line on `stdout` is a self-contained JSON object tagged by `"event"` (`snake_case`). Diagnostic logs (`RUST_LOG`) are always written to `stderr`.
 
 ```json
-{"event":"archive_opened","path":"fg-01.bin","archive_size":13734521849,"block_count":2}
-{"event":"stage_started","stage":"block_1_stage_0","codec":"magic2"}
-{"event":"progress","bytes_read":536870912,"bytes_written":268435456,"total_bytes":27694822243,"throughput_mb_s":74.5}
-{"event":"file_extracted","path":"data/file001.bin","size":1048576,"crc_verified":true}
-{"event":"warning","message":"..."}
-{"event":"completed","elapsed_ms":359881,"total_written":27694822243}
-{"event":"failed","error":"stage #3 'xt3azp' failed: ..."}
+{"schema_version":1,"event":"archive_opened","path":"fg-01.bin","archive_size":13734521849,"block_count":2}
+{"schema_version":1,"event":"stage_started","stage":"block_1_stage_0","codec":"magic2"}
+{"schema_version":1,"event":"progress","bytes_read":536870912,"bytes_written":268435456,"total_bytes":27694822243,"throughput_mb_s":74.5}
+{"schema_version":1,"event":"file_extracted","path":"data/file001.bin","size":1048576,"crc_verified":true}
+{"schema_version":1,"event":"warning","message":"..."}
+{"schema_version":1,"event":"completed","elapsed_ms":359881,"total_written":27694822243}
+{"schema_version":1,"event":"failed","error":"stage #3 'xt3azp' failed: ..."}
 ```
 
 ### Diagnostics & Logging
@@ -99,9 +102,9 @@ Add `farc-core` (and optionally `farc-cls` for external `arc.ini` / CLS plugins)
 
 ```toml
 [dependencies]
-farc-core = "1.1"
+farc-core = "1.2"
 # Optional: external arc.ini / cls-*.dll / cls-*.so bridge
-farc-cls = "1.1"
+farc-cls = "1.2"
 ```
 
 *(For the CLI binary: `cargo install farc`.)*
@@ -142,6 +145,8 @@ fn unpack(archive_path: &str, out_dir: &str) -> farc_core::Result<()> {
         include_globs: vec![],        // e.g. vec!["*.dll".into()]
         exclude_globs: vec![],        // e.g. vec!["*.bik".into()]
         skip_existing: false,
+        overwrite: farc_core::OverwriteMode::Always,
+        preserve_mtime: true,
         cancel: Some(Arc::clone(&cancel)),
     };
 
@@ -305,3 +310,22 @@ crates/
    ```
 3. **Verify bit-exactness on real archives**: any optimization to `preflate`, `reflate`, `lolz`, `rz`, or `srep` must preserve identical CRC-32 output.
 4. **Keep `TODO.md` in sync** when completing roadmap items or updating benchmarks.
+
+---
+
+## 5. Optional C ABI (`libfarc`)
+
+To embed `farc` directly into C, C++, Python (`ctypes`), C# (`DllImport`), Go (`cgo`), or Zig launchers without spawning a subprocess, build `crates/farc-c`:
+
+```bash
+cargo build --release -p farc-c
+# Produces target/release/libfarc.{so,dylib,a} (or farc.dll)
+# C header: crates/farc-c/include/farc.h
+```
+
+Key C functions (see `crates/farc-c/include/farc.h` for full signatures and error codes):
+- `farc_open(path)` / `farc_close(handle)` — open/close an archive handle.
+- `farc_file_count(handle)`, `farc_block_count(handle)`, `farc_total_orig_size(handle)`.
+- `farc_inspect_json(handle, &json_out)` + `farc_free_string(json_out)` — versioned JSON metadata (`schema_version: 1`).
+- `farc_extract(handle, output_dir, &options, callback, user_data)` — streams versioned JSON progress events; returning non-zero from `callback` cancels extraction promptly.
+- `farc_last_error()` — thread-local error message string.

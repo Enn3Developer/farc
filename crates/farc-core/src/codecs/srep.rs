@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind};
+use super::srep_hash::SrepHasher;
 use crate::error::{FarcError, Result};
 
 /// `"SREP"` in little-endian (`0x50455253`).
@@ -16,6 +17,9 @@ const _SREP_FORMAT_VERSION2: u32 = 2; // IO-LZ, unrounded matches
 const SREP_FORMAT_VERSION3: u32 = 3; // Future-LZ (e.g. `srep:m3f` / `srep:m3yf`)
 const SREP_FORMAT_VERSION4: u32 = 4; // Index-LZ (footer-indexed Future-LZ)
 const SREP_FOOTER_VERSION1: u32 = 1;
+/// Upper bound on a single SREP block's literal/original/stat buffer (256 MiB)
+/// to prevent unbounded allocations from corrupted or adversarial headers.
+const MAX_SREP_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 const INDEX_LZ_FOOTER_SIZE: usize = 24; // 6 x u32
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -486,11 +490,7 @@ impl CodecDecoder for SrepCodec {
         let format_version = header[2] & 0xFF;
         let hash_num = (header[2] >> 8) & 0xFF;
         let hash_seed_size = ((header[2] >> 16) & 0xFF) as usize;
-        let hash_size = if hash_num == 0 {
-            0
-        } else {
-            (((header[2] >> 24) & 0xFF) + 16) as usize
-        };
+        let hash_size = (((header[2] >> 24) & 0xFF).wrapping_add(16) & 0xFF) as usize;
         let base_len = header[3] as u64;
 
         if !(SREP_FORMAT_VERSION1..=SREP_FORMAT_VERSION4).contains(&format_version) {
@@ -500,11 +500,12 @@ impl CodecDecoder for SrepCodec {
             });
         }
 
-        // Skip optional hash seed bytes.
+        // Read optional hash seed bytes and build the per-block verifier.
+        let mut seed = vec![0u8; hash_seed_size];
         if hash_seed_size > 0 {
-            let mut seed = vec![0u8; hash_seed_size];
             input.read_exact(&mut seed)?;
         }
+        let hasher = SrepHasher::from_header(hash_num, hash_size, &seed);
 
         // Index-LZ (v4): spool the body (RAM up to ram_limit_bytes, then RAII SpillFile),
         // read the trailing match index + footer, then run the Future-LZ decoder per block.
@@ -588,6 +589,7 @@ impl CodecDecoder for SrepCodec {
             let mut lit_buf: Vec<u8> = Vec::new();
             let mut out_buf: Vec<u8> = Vec::new();
             let mut blk_hdr_raw = [0u8; 12];
+            let mut hash_buf = vec![0u8; hash_size];
 
             for &blk_stat_bytes in &block_stat_sizes {
                 if !blk_stat_bytes.is_multiple_of(4) {
@@ -610,10 +612,21 @@ impl CodecDecoder for SrepCodec {
                     return Err(FarcError::UnexpectedEof("SREP Index-LZ v4 block header"));
                 }
                 spool.read_range(spool_pos, &mut blk_hdr_raw)?;
+                if hash_size > 0 {
+                    spool.read_range(spool_pos + 12, &mut hash_buf)?;
+                }
                 spool_pos += 12 + hash_size as u64;
 
                 let data_size = u32::from_le_bytes(blk_hdr_raw[0..4].try_into().unwrap()) as usize;
                 let orig_size = u32::from_le_bytes(blk_hdr_raw[4..8].try_into().unwrap()) as usize;
+                if data_size > MAX_SREP_BLOCK_SIZE || orig_size > MAX_SREP_BLOCK_SIZE {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: total_written,
+                        reason: format!(
+                            "SREP Index-LZ v4 block size exceeds safety bound (data={data_size}, orig={orig_size})"
+                        ),
+                    });
+                }
                 let inline_stat_size =
                     u32::from_le_bytes(blk_hdr_raw[8..12].try_into().unwrap()) as u64;
                 spool_pos = spool_pos.saturating_add(inline_stat_size);
@@ -640,6 +653,7 @@ impl CodecDecoder for SrepCodec {
                     false,
                     4,
                 )?;
+                hasher.verify_block(&out_buf, &hash_buf, total_written)?;
                 output.write_all(&out_buf)?;
                 total_written += orig_size as u64;
             }
@@ -654,7 +668,7 @@ impl CodecDecoder for SrepCodec {
         let mut total_written = 0u64;
         let mut future = FutureLzState::new(self.ram_limit_bytes);
         let mut io_history = IoHistory::new(self.ram_limit_bytes);
-        let mut hash_discard = vec![0u8; hash_size];
+        let mut hash_buf = vec![0u8; hash_size];
         let mut stat_raw: Vec<u8> = Vec::new();
         let mut lit_buf: Vec<u8> = Vec::new();
         let mut out_buf: Vec<u8> = Vec::new();
@@ -672,7 +686,7 @@ impl CodecDecoder for SrepCodec {
                 return Err(FarcError::UnexpectedEof("SREP block header"));
             }
             if hash_size > 0 {
-                input.read_exact(&mut hash_discard)?;
+                input.read_exact(&mut hash_buf)?;
             }
 
             let data_size = blk_hdr[0] as usize;
@@ -683,6 +697,17 @@ impl CodecDecoder for SrepCodec {
                 return Err(FarcError::CorruptedBlock {
                     offset: total_written,
                     reason: format!("SREP stat_size ({stat_size}) is not a multiple of 4"),
+                });
+            }
+            if data_size > MAX_SREP_BLOCK_SIZE
+                || orig_size > MAX_SREP_BLOCK_SIZE
+                || stat_size > MAX_SREP_BLOCK_SIZE
+            {
+                return Err(FarcError::CorruptedBlock {
+                    offset: total_written,
+                    reason: format!(
+                        "SREP block size exceeds safety bound (data={data_size}, orig={orig_size}, stat={stat_size})"
+                    ),
                 });
             }
 
@@ -710,6 +735,7 @@ impl CodecDecoder for SrepCodec {
                     round_matches,
                     stats_per_match,
                 )?;
+                hasher.verify_block(&out_buf, &hash_buf, block_start)?;
                 output.write_all(&out_buf)?;
             } else {
                 // IO-LZ (v1/v2)
@@ -773,6 +799,7 @@ impl CodecDecoder for SrepCodec {
                     });
                 }
                 out_buf[out_pos..].copy_from_slice(&lit_buf[in_pos..]);
+                hasher.verify_block(&out_buf, &hash_buf, block_start)?;
                 io_history.append(&out_buf)?;
                 output.write_all(&out_buf)?;
             }
@@ -800,7 +827,8 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&0x2605_1972u32.to_le_bytes());
         stream.extend_from_slice(&SREP_SIGNATURE.to_le_bytes());
-        stream.extend_from_slice(&SREP_FORMAT_VERSION3.to_le_bytes());
+        let flags = SREP_FORMAT_VERSION3 | (super::super::srep_hash::HASH_NUM_NONE << 8) | (0xF0u32 << 24);
+        stream.extend_from_slice(&flags.to_le_bytes());
         stream.extend_from_slice(&16u32.to_le_bytes());
 
         let stat0: [u32; 4] = [0, 40, 0, 0];
@@ -861,7 +889,8 @@ mod tests {
         // Archive header (v4 = Index-LZ, hash_num = 0, base_len = 16)
         stream.extend_from_slice(&bulat_sig.to_le_bytes());
         stream.extend_from_slice(&SREP_SIGNATURE.to_le_bytes());
-        stream.extend_from_slice(&SREP_FORMAT_VERSION4.to_le_bytes());
+        let flags = SREP_FORMAT_VERSION4 | (super::super::srep_hash::HASH_NUM_NONE << 8) | (0xF0u32 << 24);
+        stream.extend_from_slice(&flags.to_le_bytes());
         stream.extend_from_slice(&16u32.to_le_bytes());
 
         // Block 0: inline stat_size = 0, all 32 bytes literals
@@ -913,6 +942,68 @@ mod tests {
                 .unwrap();
             assert_eq!(written, expected.len() as u64);
             assert_eq!(output, expected);
+        }
+    }
+
+    fn build_hashed_v3_stream(hash_num: u32, seed: &[u8], hash_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+        let hash_size_enc = (hash_bytes.len() as u32).wrapping_sub(16) & 0xFF;
+        let flags = SREP_FORMAT_VERSION3
+            | (hash_num << 8)
+            | ((seed.len() as u32) << 16)
+            | (hash_size_enc << 24);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&0x2605_1972u32.to_le_bytes());
+        stream.extend_from_slice(&SREP_SIGNATURE.to_le_bytes());
+        stream.extend_from_slice(&flags.to_le_bytes());
+        stream.extend_from_slice(&16u32.to_le_bytes());
+        stream.extend_from_slice(seed);
+
+        stream.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(hash_bytes);
+        stream.extend_from_slice(payload);
+
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream
+    }
+
+    #[test]
+    fn verifies_all_srep_block_hashes_and_rejects_corruption() {
+        use super::super::srep_hash::{
+            HASH_NUM_MD5, HASH_NUM_SHA1, HASH_NUM_SHA512, HASH_NUM_SIPHASH, HASH_NUM_VMAC,
+            VmacCtx, md5, sha1, sha512, siphash24,
+        };
+
+        // Cover > 4096 bytes so VMAC exercises multi-NH-block poly_step + tail.
+        let payload: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+        let vmac_key: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let sip_key: [u8; 16] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+
+        let cases: Vec<(u32, Vec<u8>, Vec<u8>)> = vec![
+            (HASH_NUM_MD5, vec![], md5(&payload).to_vec()),
+            (HASH_NUM_SHA1, vec![], sha1(&payload).to_vec()),
+            (HASH_NUM_SHA512, vec![], sha512(&payload).to_vec()),
+            (HASH_NUM_VMAC, vmac_key.to_vec(), VmacCtx::new(&vmac_key).vhash_128(&payload).to_vec()),
+            (HASH_NUM_SIPHASH, sip_key.to_vec(), siphash24(&sip_key, &payload).to_le_bytes().to_vec()),
+        ];
+
+        let codec = SrepCodec::new();
+        for (hash_num, seed, digest) in cases {
+            let valid = build_hashed_v3_stream(hash_num, &seed, &digest, &payload);
+            let mut out = Vec::new();
+            let n = codec.decode(&mut Cursor::new(&valid), &mut out, &[], None).unwrap();
+            assert_eq!(n, payload.len() as u64);
+            assert_eq!(out, payload);
+
+            // Flip 1 bit in the stored hash -> must fail with CorruptedBlock.
+            let mut bad_digest = digest.clone();
+            bad_digest[0] ^= 0x01;
+            let corrupt = build_hashed_v3_stream(hash_num, &seed, &bad_digest, &payload);
+            let mut out2 = Vec::new();
+            let err = codec.decode(&mut Cursor::new(&corrupt), &mut out2, &[], None).unwrap_err();
+            assert!(matches!(err, FarcError::CorruptedBlock { .. }), "expected CorruptedBlock for hash_num={hash_num}, got {err:?}");
         }
     }
 }

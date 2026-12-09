@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::codec::CodecRegistry;
 use crate::crc::{Crc32Hasher, StreamingCrc32};
@@ -17,6 +17,20 @@ use crate::format::{ArchiveMetadata, FileEntry};
 const PIPE_CHUNK_SIZE: usize = 256 * 1024;
 /// Number of in-flight chunks buffered per pipeline stage (16 * 256 KiB = 4 MiB per edge).
 const PIPE_CHANNEL_BOUND: usize = 16;
+
+/// Policy when an extracted file path already exists on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverwriteMode {
+    /// Overwrite existing files unconditionally (default).
+    #[default]
+    Always,
+    /// Skip files that already exist on disk.
+    Skip,
+    /// Overwrite only when the archive entry's modification time is strictly newer.
+    Newer,
+    /// Fail with `io::ErrorKind::AlreadyExists` if any target file already exists.
+    Error,
+}
 
 /// Options controlling archive extraction.
 #[derive(Debug, Clone)]
@@ -31,6 +45,10 @@ pub struct ExtractOptions {
     pub exclude_globs: Vec<String>,
     /// Skip writing files that already exist on disk with the expected size.
     pub skip_existing: bool,
+    /// Policy for handling existing files on disk.
+    pub overwrite: OverwriteMode,
+    /// Preserve file modification timestamps (`mtime`) from the archive (default: `true`).
+    pub preserve_mtime: bool,
     /// Optional cooperative cancellation flag (e.g. set by SIGINT/SIGTERM handler).
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -45,6 +63,8 @@ impl Default for ExtractOptions {
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
             skip_existing: false,
+            overwrite: OverwriteMode::Always,
+            preserve_mtime: true,
             cancel: None,
         }
     }
@@ -137,57 +157,118 @@ fn should_extract_path(path: &str, options: &ExtractOptions) -> bool {
         .any(|g| glob_match(g, path))
 }
 
-/// Create a bounded in-memory pipe pair with a zero-allocation buffer recycling channel.
-fn make_pipe() -> (PipeWriter, PipeReader) {
-    let (data_tx, data_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND);
-    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_CHANNEL_BOUND + 2);
+/// Maximum sleep interval while blocked on a full/empty pipe when cancellation is enabled.
+const PIPE_CANCEL_POLL: Duration = Duration::from_millis(15);
+
+struct PipeState {
+    queue: VecDeque<Vec<u8>>,
+    recycle: Vec<Vec<u8>>,
+    writer_closed: bool,
+    reader_closed: bool,
+}
+
+struct PipeShared {
+    state: Mutex<PipeState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Create a bounded in-memory pipe pair with a zero-allocation buffer recycling pool
+/// and prompt unblocking when `cancel` is triggered.
+fn make_pipe(cancel: Option<Arc<AtomicBool>>) -> (PipeWriter, PipeReader) {
+    let shared = Arc::new(PipeShared {
+        state: Mutex::new(PipeState {
+            queue: VecDeque::with_capacity(PIPE_CHANNEL_BOUND),
+            recycle: Vec::with_capacity(PIPE_CHANNEL_BOUND + 2),
+            writer_closed: false,
+            reader_closed: false,
+        }),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+        cancel,
+    });
     (
-        PipeWriter::new(data_tx, recycle_rx),
-        PipeReader::new(data_rx, recycle_tx),
+        PipeWriter::new(Arc::clone(&shared)),
+        PipeReader::new(shared),
     )
 }
 
 /// Bounded in-memory pipe writer sending chunks to the next pipeline stage thread,
 /// reusing returned buffers from downstream to avoid per-chunk heap allocations.
 struct PipeWriter {
-    tx: SyncSender<Vec<u8>>,
-    recycle_rx: Receiver<Vec<u8>>,
+    shared: Arc<PipeShared>,
     buf: Vec<u8>,
 }
 
 impl PipeWriter {
-    fn new(tx: SyncSender<Vec<u8>>, recycle_rx: Receiver<Vec<u8>>) -> Self {
+    fn new(shared: Arc<PipeShared>) -> Self {
         Self {
-            tx,
-            recycle_rx,
+            shared,
             buf: Vec::with_capacity(PIPE_CHUNK_SIZE),
         }
     }
 
-    fn take_reusable_buf(&self) -> Vec<u8> {
-        match self.recycle_rx.try_recv() {
-            Ok(mut b) => {
+    fn flush_chunk(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while guard.queue.len() >= PIPE_CHANNEL_BOUND && !guard.reader_closed {
+            if is_cancelled(&self.shared.cancel) {
+                guard.writer_closed = true;
+                self.shared.not_empty.notify_all();
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+            }
+            if self.shared.cancel.is_some() {
+                let (g, _) = self
+                    .shared
+                    .not_full
+                    .wait_timeout(guard, PIPE_CANCEL_POLL)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            } else {
+                guard = self
+                    .shared
+                    .not_full
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if is_cancelled(&self.shared.cancel) {
+            guard.writer_closed = true;
+            self.shared.not_empty.notify_all();
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+        }
+        if guard.reader_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "downstream stage closed",
+            ));
+        }
+        let next_buf = match guard.recycle.pop() {
+            Some(mut b) => {
                 b.clear();
                 b
             }
-            Err(_) => Vec::with_capacity(PIPE_CHUNK_SIZE),
-        }
-    }
-
-    fn flush_chunk(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            let next_buf = self.take_reusable_buf();
-            let chunk = std::mem::replace(&mut self.buf, next_buf);
-            self.tx
-                .send(chunk)
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream stage closed"))?;
-        }
+            None => Vec::with_capacity(PIPE_CHUNK_SIZE),
+        };
+        let chunk = std::mem::replace(&mut self.buf, next_buf);
+        guard.queue.push_back(chunk);
+        self.shared.not_empty.notify_one();
         Ok(())
     }
 }
 
 impl Write for PipeWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if is_cancelled(&self.shared.cancel) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+        }
         let mut offset = 0;
         while offset < data.len() {
             let space = PIPE_CHUNK_SIZE - self.buf.len();
@@ -208,33 +289,42 @@ impl Write for PipeWriter {
 
 impl Drop for PipeWriter {
     fn drop(&mut self) {
-        let _ = self.flush_chunk();
+        if !is_cancelled(&self.shared.cancel) {
+            let _ = self.flush_chunk();
+        }
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.writer_closed = true;
+        self.shared.not_empty.notify_all();
     }
 }
 
 /// Bounded in-memory pipe reader consuming chunks from the previous pipeline stage thread
 /// and returning spent buffers back to the producer's pool.
 struct PipeReader {
-    rx: Receiver<Vec<u8>>,
-    recycle_tx: SyncSender<Vec<u8>>,
+    shared: Arc<PipeShared>,
     current: Vec<u8>,
     pos: usize,
 }
 
 impl PipeReader {
-    fn new(rx: Receiver<Vec<u8>>, recycle_tx: SyncSender<Vec<u8>>) -> Self {
+    fn new(shared: Arc<PipeShared>) -> Self {
         Self {
-            rx,
-            recycle_tx,
+            shared,
             current: Vec::new(),
             pos: 0,
         }
     }
 
-    fn recycle_current(&mut self) {
-        if self.current.capacity() >= PIPE_CHUNK_SIZE {
-            let spent = std::mem::take(&mut self.current);
-            let _ = self.recycle_tx.try_send(spent);
+    fn recycle_into(state: &mut PipeState, buf: &mut Vec<u8>) {
+        if buf.capacity() >= PIPE_CHUNK_SIZE && state.recycle.len() < PIPE_CHANNEL_BOUND + 2 {
+            let spent = std::mem::take(buf);
+            state.recycle.push(spent);
+        } else {
+            buf.clear();
         }
     }
 }
@@ -242,13 +332,45 @@ impl PipeReader {
 impl Read for PipeReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.current.len() {
-            self.recycle_current();
-            match self.rx.recv() {
-                Ok(chunk) => {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::recycle_into(&mut guard, &mut self.current);
+            while guard.queue.is_empty() && !guard.writer_closed {
+                if is_cancelled(&self.shared.cancel) {
+                    guard.reader_closed = true;
+                    self.shared.not_full.notify_all();
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+                }
+                if self.shared.cancel.is_some() {
+                    let (g, _) = self
+                        .shared
+                        .not_empty
+                        .wait_timeout(guard, PIPE_CANCEL_POLL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                } else {
+                    guard = self
+                        .shared
+                        .not_empty
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if is_cancelled(&self.shared.cancel) {
+                guard.reader_closed = true;
+                self.shared.not_full.notify_all();
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+            }
+            match guard.queue.pop_front() {
+                Some(chunk) => {
+                    self.shared.not_full.notify_one();
                     self.current = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0),
+                None => return Ok(0),
             }
         }
         let avail = self.current.len() - self.pos;
@@ -261,7 +383,14 @@ impl Read for PipeReader {
 
 impl Drop for PipeReader {
     fn drop(&mut self) {
-        self.recycle_current();
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::recycle_into(&mut guard, &mut self.current);
+        guard.reader_closed = true;
+        self.shared.not_full.notify_all();
     }
 }
 
@@ -291,7 +420,7 @@ enum DiskCmd {
     CreateDir(PathBuf),
     OpenFile { path: PathBuf, size: u64 },
     Write(Vec<u8>),
-    CloseFile,
+    CloseFile { mtime: Option<u32> },
 }
 
 /// Consumes a decompressed solid-block stream and slices it into individual files on disk,
@@ -370,10 +499,15 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
                             let _ = recycle_tx.try_send(buf);
                         }
                     }
-                    DiskCmd::CloseFile => {
+                    DiskCmd::CloseFile { mtime } => {
                         flush_staged(&mut current_file, &mut staged)?;
                         if let Some(mut f) = current_file.take() {
                             f.flush()?;
+                            if let Some(ts) = mtime
+                                && ts > 0
+                            {
+                                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(ts)));
+                            }
                         }
                     }
                 }
@@ -413,13 +547,39 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
                     continue;
                 }
 
-                let already_exists = selected
-                    && options.skip_existing
-                    && fs::metadata(&dest_path)
-                        .map(|m| m.is_file() && m.len() == entry.size)
-                        .unwrap_or(false);
+                let skip_due_to_existing = if !selected {
+                    false
+                } else {
+                    let existing_meta = fs::metadata(&dest_path).ok();
+                    match (options.overwrite, existing_meta) {
+                        (OverwriteMode::Error, Some(_)) => {
+                            return Err(FarcError::Io(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!("target file already exists: {}", dest_path.display()),
+                            )));
+                        }
+                        (OverwriteMode::Skip, Some(m)) if m.is_file() => true,
+                        (OverwriteMode::Newer, Some(m)) if m.is_file() => {
+                            if entry.mtime == 0 {
+                                true
+                            } else {
+                                let archive_time =
+                                    UNIX_EPOCH + Duration::from_secs(u64::from(entry.mtime));
+                                m.modified()
+                                    .map(|disk_time| disk_time >= archive_time)
+                                    .unwrap_or(false)
+                            }
+                        }
+                        (OverwriteMode::Always, Some(m))
+                            if options.skip_existing && m.is_file() && m.len() == entry.size =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    }
+                };
 
-                let write_this_file = selected && !already_exists;
+                let write_this_file = selected && !skip_due_to_existing;
 
                 if write_this_file
                     && cmd_tx
@@ -489,7 +649,7 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
                 }
 
                 if write_this_file {
-                    if cmd_tx.send(DiskCmd::CloseFile).is_err() {
+                    if cmd_tx.send(DiskCmd::CloseFile { mtime: options.preserve_mtime.then_some(entry.mtime) }).is_err() {
                         writer_disconnected = true;
                         return Ok(());
                     }
@@ -638,7 +798,7 @@ where
     // Build a multi-threaded in-RAM streaming pipeline with pooled chunk buffers:
     //   [archive reader] -> stage 0 -> stage 1 -> ... -> [SolidFileWriter]
     let stage_count = stages.len();
-    let (mut first_writer, first_reader) = make_pipe();
+    let (mut first_writer, first_reader) = make_pipe(options.cancel.clone());
 
     std::thread::scope(|scope| {
         // Producer thread: streams at most `block.comp_size` bytes from archive into `first_writer`.
@@ -670,7 +830,7 @@ where
         let mut stage_handles = Vec::with_capacity(stage_count);
 
         for (idx, (spec, decoder)) in stages.into_iter().enumerate() {
-            let (mut stage_out, next_reader) = make_pipe();
+            let (mut stage_out, next_reader) = make_pipe(options.cancel.clone());
             let expected_orig = if idx + 1 == stage_count {
                 Some(block.total_orig_size)
             } else {
@@ -769,6 +929,9 @@ where
             }
         }
 
+        if is_cancelled(&options.cancel) && (write_res.is_err() || !upstream_errors.is_empty()) {
+            return Err(FarcError::Cancelled);
+        }
         let (f_cnt, s_cnt, d_cnt) = select_root_cause(upstream_errors, write_res)?;
         Ok((f_cnt, s_cnt, d_cnt, comp_consumed))
     })
@@ -1124,6 +1287,92 @@ where
         total_bytes_written,
         elapsed_ms,
     })
+}
+
+
+/// Discover sequential sibling archive volumes for multi-volume repacks.
+///
+/// Recognizes common FreeArc / FitGirl naming schemes:
+/// - Numbered stem before extension: `fg-01.bin`, `fg-02.bin`, ..., `fg-10.bin` (also `_01`, `.01`, `part1.arc`)
+/// - Numeric extension: `archive.001`, `archive.002`, ..., `archive.010`
+///
+/// Returns matching sibling paths sorted in natural numeric order (e.g. `1, 2, ..., 10`).
+/// If `first` does not match a numbered pattern or no siblings exist, returns `vec![first.to_path_buf()]`.
+pub fn discover_volumes(first: &Path) -> Vec<PathBuf> {
+    let Some(file_name) = first.file_name().and_then(|n| n.to_str()) else {
+        return vec![first.to_path_buf()];
+    };
+    let parent = match first.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    // Case 1: numeric extension (e.g. archive.001, archive.bin.001)
+    if let Some((stem, ext)) = file_name.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.bytes().all(|b| b.is_ascii_digit())
+    {
+        let mut found: Vec<(u64, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && let Some((s, e)) = name.rsplit_once('.')
+                    && s == stem
+                    && !e.is_empty()
+                    && e.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(num) = e.parse::<u64>()
+                {
+                    found.push((num, p));
+                }
+            }
+        }
+        if !found.is_empty() {
+            found.sort_by_key(|(n, _)| *n);
+            return found.into_iter().map(|(_, p)| p).collect();
+        }
+        return vec![first.to_path_buf()];
+    }
+
+    // Case 2: trailing digits in stem before extension (e.g. fg-01.bin, data_1.arc)
+    if let Some((stem, ext)) = file_name.rsplit_once('.') {
+        let digit_start = stem
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if digit_start > 0 && digit_start < stem.len() {
+            let prefix = &stem[..digit_start];
+            let ext_lower = ext.to_ascii_lowercase();
+            let mut found: Vec<(u64, PathBuf)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && let Some((s, e)) = name.rsplit_once('.')
+                        && e.to_ascii_lowercase() == ext_lower
+                        && let Some(rest) = s.strip_prefix(prefix)
+                        && !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(num) = rest.parse::<u64>()
+                    {
+                        found.push((num, p));
+                    }
+                }
+            }
+            if !found.is_empty() {
+                found.sort_by_key(|(n, _)| *n);
+                return found.into_iter().map(|(_, p)| p).collect();
+            }
+        }
+    }
+
+    vec![first.to_path_buf()]
 }
 
 #[cfg(test)]
@@ -1533,5 +1782,160 @@ mod tests {
         assert_eq!(fs::read(tmp_dir2.join("b/two.txt")).unwrap(), FILE2);
         assert!(!tmp_dir2.join("a/one.txt").exists());
         let _ = fs::remove_dir_all(&tmp_dir2);
+    }
+
+    #[test]
+    fn cancelled_blocked_pipe_unblocks_immediately() {
+        // 1. Blocked PipeReader (empty pipe)
+        let cancel_r = Arc::new(AtomicBool::new(false));
+        let (_w, mut r) = make_pipe(Some(Arc::clone(&cancel_r)));
+        let cancel_trigger = Arc::clone(&cancel_r);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let mut buf = [0u8; 16];
+        let err = r.read(&mut buf).unwrap_err();
+        t.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 2. Blocked PipeWriter (full pipe)
+        let cancel_w = Arc::new(AtomicBool::new(false));
+        let (mut w, _r) = make_pipe(Some(Arc::clone(&cancel_w)));
+        let chunk = vec![0xAAu8; PIPE_CHUNK_SIZE];
+        for _ in 0..PIPE_CHANNEL_BOUND {
+            w.write_all(&chunk).unwrap();
+        }
+        let cancel_trigger2 = Arc::clone(&cancel_w);
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_trigger2.store(true, Ordering::Relaxed);
+        });
+        let started2 = Instant::now();
+        let err2 = w.write_all(&chunk).unwrap_err();
+        t2.join().unwrap();
+        assert_eq!(err2.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(started2.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn preserves_mtime_and_enforces_overwrite_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "farc_meta_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let archive_mtime: u32 = 1_700_000_000;
+        let (arc_bytes, _) = build_two_file_archive("storing");
+        let registry = CodecRegistry::with_builtins();
+        let mut cursor = std::io::Cursor::new(&arc_bytes);
+        let mut meta = crate::format::open_archive(&mut cursor, &registry).unwrap();
+        for f in &mut meta.files {
+            f.mtime = archive_mtime;
+        }
+
+        // 1. Extract with preserve_mtime = true
+        let opts = ExtractOptions {
+            output_dir: dir.clone(),
+            preserve_mtime: true,
+            ..Default::default()
+        };
+        extract_archive(&mut cursor, &meta, &registry, &opts, |_| {}).unwrap();
+        let target = dir.join("a.txt");
+        assert_eq!(fs::read(&target).unwrap(), FILE1);
+        let disk_mtime = fs::metadata(&target)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(disk_mtime, u64::from(archive_mtime));
+
+        // 2. OverwriteMode::Error must fail on existing file
+        let err_opts = ExtractOptions {
+            output_dir: dir.clone(),
+            overwrite: OverwriteMode::Error,
+            ..Default::default()
+        };
+        let err = extract_archive(&mut cursor, &meta, &registry, &err_opts, |_| {}).unwrap_err();
+        assert!(matches!(err, FarcError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
+
+        // 3. OverwriteMode::Skip skips existing files without modifying content
+        fs::write(&target, b"custom").unwrap();
+        let skip_opts = ExtractOptions {
+            output_dir: dir.clone(),
+            overwrite: OverwriteMode::Skip,
+            ..Default::default()
+        };
+        let rep = extract_archive(&mut cursor, &meta, &registry, &skip_opts, |_| {}).unwrap();
+        assert_eq!(rep.files_skipped, 2);
+        assert_eq!(fs::read(&target).unwrap(), b"custom");
+
+        // 4. OverwriteMode::Newer skips when disk file is newer than archive_mtime
+        let newer_opts = ExtractOptions {
+            output_dir: dir.clone(),
+            overwrite: OverwriteMode::Newer,
+            ..Default::default()
+        };
+        let rep2 = extract_archive(&mut cursor, &meta, &registry, &newer_opts, |_| {}).unwrap();
+        assert_eq!(rep2.files_skipped, 2);
+        assert_eq!(fs::read(&target).unwrap(), b"custom");
+
+        // Backdate a.txt -> OverwriteMode::Newer overwrites a.txt while skipping b.txt
+        let f = fs::OpenOptions::new().write(true).open(&target).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(archive_mtime - 100)))
+            .unwrap();
+        drop(f);
+        let rep3 = extract_archive(&mut cursor, &meta, &registry, &newer_opts, |_| {}).unwrap();
+        assert_eq!(rep3.files_extracted, 1);
+        assert_eq!(rep3.files_skipped, 1);
+        assert_eq!(fs::read(&target).unwrap(), FILE1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_numbered_multi_volume_archives_in_numeric_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "farc_vol_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for name in ["fg-02.bin", "fg-10.bin", "fg-01.bin", "fg-03.bin", "fg-selective.bin"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let vols = discover_volumes(&dir.join("fg-01.bin"));
+        let names: Vec<String> = vols
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["fg-01.bin", "fg-02.bin", "fg-03.bin", "fg-10.bin"]);
+
+        for name in ["game.002", "game.001", "game.010"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let vols2 = discover_volumes(&dir.join("game.001"));
+        let names2: Vec<String> = vols2
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names2, vec!["game.001", "game.002", "game.010"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

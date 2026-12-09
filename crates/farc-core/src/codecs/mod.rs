@@ -7,6 +7,7 @@ pub mod preflate;
 pub mod reflate;
 pub mod rz;
 pub mod srep;
+pub mod srep_hash;
 pub mod xt09;
 pub mod xtool;
 

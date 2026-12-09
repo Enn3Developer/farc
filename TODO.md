@@ -37,18 +37,22 @@
 
 ---
 
-## Upcoming Roadmap (`v1.2.0`+)
+### v1.2.0 — Multi-Volume, SREP Hash Verification, Metadata, C ABI & Hardening ✅
+
+- [x] **Multi-volume auto-extraction**: extract multiple archives in one command (`farc extract -o ./out fg-*.bin`) or auto-discover sequential sibling volumes via `--auto-volumes` (`-V`) and `farc_core::discover_volumes`.
+- [x] **Versioned JSON/NDJSON schema (`schema_version: 1`)**: every `--json` response and `--json-events` NDJSON line now carries `"schema_version": 1` (`farc_core::SCHEMA_VERSION`).
+- [x] **Immediate cancellation on blocked pipes**: replaced `mpsc::sync_channel` in the inter-stage RAM pipeline with a `Condvar`-backed cancellable ring pipe that unblocks stalled producers/consumers within milliseconds on `SIGINT`/`SIGTERM`.
+- [x] **Metadata preservation & overwrite modes**: restores file `mtime` by default (`--no-preserve-mtime` to opt out) and adds `--overwrite always|skip|newer|error` (`OverwriteMode`).
+- [x] **SREP block hash verification**: pure-Rust, zero-`unsafe` per-block verification for all SREP 3.93 hash algorithms (**VMAC-128/VHASH**, **SipHash-2-4**, **MD5**, **SHA-1**, **SHA-512**), bit-exact against real FitGirl repacks.
+- [x] **Optional C ABI (`libfarc` / `crates/farc-c`)**: shared (`cdylib`) and static (`staticlib`) library + `crates/farc-c/include/farc.h` for embedding in C/C++/Python/C#/Go/Zig launchers with JSON metadata and cancellable progress callbacks.
+- [x] **Fuzzing & corruption hardening**: deterministic adversarial corruption test suite across all parsers/codecs (`crates/farc-core/tests/corruption_hardening.rs`), `cargo-fuzz` targets under `fuzz/`, and hardened allocation bounds in `xtool` and `srep`.
+
+---
+
+## Upcoming Roadmap (`v1.3.0`+)
 
 ### CLI & Container Features
-- [ ] **Multi-volume auto-extraction**: extract `fg-01.bin`, `fg-02.bin`, ... sequences in a single `farc extract` invocation.
 - [ ] **Encrypted archives**: FreeArc header/block decryption (AES / Twofish / Serpent) via `--password`, `FARC_PASSWORD`, or stdin.
-- [ ] **Metadata preservation**: restore file `mtime` and Unix permissions, plus `--overwrite` control.
-- [ ] **Versioned JSON/NDJSON schema (`schema_version: 1`)**: formal stability contract for external launchers and GUIs.
-
-### Pipeline & Reliability
-- [ ] **Immediate cancellation on blocked pipes**: wake threads blocked on in-RAM pipeline channels immediately on `SIGINT`/`SIGTERM`.
-- [ ] **Fuzzing & corruption hardening**: `cargo-fuzz` targets for `MemoryBuffer`, `FOOTER_BLOCK`, `DIR_BLOCK`, `delta`, `4x4`, and `srep`.
-- [ ] **SREP block hash verification**: optional verification of SREP block checksums (VMAC / Blake2 / MD5).
 
 ### Additional Codecs & Performance
 - [ ] **XTool extensions**: optional LZ4 / Oodle (`ooz`) and `png` plugins, plus wiring the native `reflate` engine into `XTL0` sub-codecs.
@@ -58,4 +62,3 @@
 
 ### Ecosystem & Embeddings
 - [ ] **Reproducible benchmark harness**: automated script comparing `farc` vs `unarc` / FitGirl `setup.exe` (wall time, MiB/s, peak RSS).
-- [ ] **Optional C ABI (`libfarc`)**: shared library for direct embedding in C/C++/Python/Electron launchers without spawning the CLI.

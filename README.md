@@ -18,9 +18,9 @@ A blazingly fast, cross-platform **FreeArc (`.arc` / `.bin`)** unpacker and repa
 
 - **100% Native FitGirl Repack Pipeline**: built-in pure-Rust decoders for `lolz`/`magic2`, `rz`/`rzs`/`rzw`, `srep`, `xtool` (`XTL0` + **preflate**), `xt` (XTool 0.9 + **reflate**), `4x4`, `dispack070`, `exe`/`bcj`, `delta`, `lzma`, and `storing`.
 - **3.2x faster than the official FitGirl installer (and less RAM)**: unpacks a full **31.6 GB / 34,088-file** repack in **~6 minutes** with **11.94 GiB peak RSS** on a 6-core Ryzen 5 7600 — vs **19m 49s** and **14.68 GiB peak RSS** for FitGirl's `setup.exe` under Wine 11.23.
-- **Full CRC-32 Verification**: auto-detects both standard IEEE 802.3 (`0xEDB88320`) and custom repack-fork polynomials (e.g. `0x0895171B`), verifying every extracted file.
-- **Multi-Threaded Streaming Pipeline**: bounded in-RAM inter-stage channels, dedicated disk writer thread, path-traversal protection, and optional SREP disk spillover (`--ram-limit-mb`).
-- **Headless & Script-Ready**: `--json`, `--json-events` (NDJSON), selective extraction (`--filter`, `--exclude`, `--skip-existing`), and standardized exit codes.
+- **Full Integrity Verification**: auto-detects both standard IEEE 802.3 (`0xEDB88320`) and custom repack-fork CRC-32 polynomials, plus pure-Rust SREP per-block hash verification (VMAC-128, SipHash-2-4, MD5, SHA-1, SHA-512).
+- **Multi-Threaded Streaming Pipeline**: bounded cancellable in-RAM inter-stage pipes, dedicated disk writer thread, `mtime` preservation, `--overwrite` control, path-traversal protection, and optional SREP disk spillover (`--ram-limit-mb`).
+- **Headless, Multi-Volume & Script-Ready**: versioned `--json` / `--json-events` (`schema_version: 1`), multi-volume auto-extraction (`--auto-volumes` / `fg-*.bin`), selective extraction (`--filter`, `--exclude`, `--skip-existing`), standardized exit codes, and optional C ABI (`libfarc`).
 - **External Fallback**: optional `arc.ini` / `cls-*.dll` / `cls-*.so` bridge (`farc-cls`) with Wine support for any legacy or exotic external compressor.
 
 ---
@@ -71,8 +71,11 @@ The binary is at `./target/release/farc`.
 ### Common Commands
 
 ```bash
-# Extract an archive (all native codecs, CRC-32 verified)
+# Extract an archive (all native codecs, CRC-32 + SREP hash verified)
 farc extract -o ./output fg-01.bin
+
+# Auto-discover and extract a full multi-volume repack (fg-01.bin .. fg-04.bin)
+farc extract --auto-volumes -o ./output fg-01.bin
 
 # Extract on a 8-16 GB RAM machine (spill SREP history to disk above 1 GiB)
 farc extract --ram-limit-mb 1024 -o ./output fg-01.bin
@@ -122,6 +125,7 @@ Need an unsupported external compressor? Pass `--arc-ini ./arc.ini --plugin-dir 
 - `crates/farc-core` — FreeArc container parser, streaming pipeline, CRC-32, and all native codecs.
 - `crates/farc-cls` — External `arc.ini` worker runner and native `ClsMain` ABI plugin host.
 - `crates/farc-cli` — Headless-first CLI binary (`farc`).
+- `crates/farc-c` — Optional C ABI (`libfarc` shared/static library + `include/farc.h`).
 
 For AI agents, automation, NDJSON schemas, and Rust library integration, read **[AGENTS.md](AGENTS.md)**.
 For roadmap and completed milestones, see **[TODO.md](TODO.md)**.

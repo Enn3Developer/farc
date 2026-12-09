@@ -14,7 +14,7 @@ pub use crc::{
     StreamingCrc32,
 };
 pub use error::{FarcError, Result};
-pub use events::ProgressEvent;
+pub use events::{ProgressEvent, SCHEMA_VERSION, VersionedEvent};
 pub use format::{
     ARC_MAGIC, ArchiveMetadata, BlockDescriptor, BlockType, DataBlockInfo, FileEntry, MemoryBuffer,
     OpenOptions, compute_crc32, find_footer_descriptor, open_archive, open_archive_from_tail,
@@ -22,6 +22,8 @@ pub use format::{
 };
 pub use method::{CodecSpec, MethodChain};
 pub use pipeline::{
+    discover_volumes,
+    OverwriteMode,
     ExtractOptions, ExtractReport, block_has_selected_files, extract_archive,
     extract_archive_from_stream, extract_block_from_reader,
 };

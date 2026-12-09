@@ -1,0 +1,16 @@
+[package]
+name = "farc-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Optional C ABI shared/static library (libfarc) wrapping farc-core"
+
+[lib]
+name = "farc"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+farc-core = { version = "1.2.0", path = "../farc-core" }
+serde_json.workspace = true
