@@ -38,10 +38,13 @@
 ### Codec nativi mancanti
 - [x] **`exe` / `bcj` (x86 BCJ filter)**: filtro eseguibili x86 (`0xE8`/`0xE9` CALL/JMP) nativo in Rust (`codecs/exe.rs`, ~4,05 GiB/s).
 - [x] **`dispack070` / `dispack` (DisPack 0.70)**: filtro disassembler x86 split-stream nativo in Rust (`codecs/dispack.rs`), validato end-to-end su `fg-04.bin`.
-- [ ] **`rz` / `rzs` / `rzw` (Razor)**:
-  - [x] Layer 1 (`codecs/rz.rs`): parser container `"CM(\x05"` (`rzs` + `rzw`), verifica CRC-32 IEEE dei chunk (validata su tutti i 13 chunk di `fg-04.bin` e 282 chunk di `fg-02.bin`), directory varint & stream routing (`0x41efd0`, validato su `fg-04` e `fg-02`), motore **rANS 32-bit 2-way interleaved**, tabella FSM 256 stati (`0x428760`), CDF adattive 14-bit (`0x41b920`).
-  - [x] Analisi completata di **Stage 1 Dedup** (`0x415590`, ~50 righe Rust) e **Stage 2 x86/x64 Filter** (`0x401630`, `E8`/`E9`/`0F 8x`/RIP-rel `48/4C 8x 05`, ~60 righe Rust).
-  - [ ] Layer 2 (Stage 3 core): porting del decoder core LZ/ROLZ (`0x4022c0`, 36 siti entropici / ~35 modelli CDF+FSM in 5.535 righe asm SSE2 + init `0x40c650` + tabelle `0x42ce00..0x42ceb0`) — consigliato decompiler (`rizin`/`rz-ghidra` o Ghidra headless) per evitare errori di 1 bit nello stream rANS; poi verifica bit-a-bit su `fg-04.bin`, `fg-03.bin` e `fg-02.bin`.
+- [x] **`rz` / `rzs` / `rzw` (Razor) 100% nativo in Rust (`codecs/rz.rs`, zero Wine, 0 unsafe)**:
+  - [x] Layer 1: parser container `"CM(\x05"` (`rz` / `rzw` seekable + 4B prefix + `rzs` stdio streaming on-demand), verifica CRC-32 IEEE dei chunk, directory varint & stream routing (`0x41efd0`), **rANS 32-bit 2-way interleaved**, FSM 256 stati (`0x428760`), CDF adattive 14-bit (`0x41b920`) e tutte le 13 `BaseExtraTable`.
+  - [x] **Stage 1 Dedup** (`0x415590`), **Stage 2 x86/x64 Filter** (`0x401630`), **Stage 3 Core LZ/ROLZ + Literal/Match-Literal + REP + tutti e 16 gli special modes** (`0x4022c0`: Delta-1/2/3/4, Delta-16 mono/stereo, Delta-32, RGB24/RGBA32 YCoCg-R, 2D RGB24 LMS image, 8/16-bit mono/stereo Sign-LMS audio, Order-0 nibble, Raw 32B).
+  - [x] Validato bit-a-bit (CRC-32 `0x0895171b`) **100% nativo senza Wine** su:
+    - `fg-04.bin` (7,71 MiB, 9 file, `srep+dispack070+delta+rzs`): **134 ms** (prima 4,0 s con Wine — **30× più veloce**).
+    - `fg-03.bin` (517,13 MiB, 5.229 file, `srep+dispack070+delta+rzs`): **7,14 s (72,4 MiB/s)**.
+    - `fg-02.bin` (**3,49 GiB**, 504 file `.fsb`, `srep:m3yf+4x4:b128mb:rzw` multi-thread): **9,07 s (393,5 MiB/s)**!
 - [ ] **`xtool` (`xt` / `xt3`)**: decoder nativo Rust per stream precompressi (zlib/lz4/zstd/oodle via `ooz`).
 - [ ] **`tor` (Tornado)**: decoder LZ77 veloce di FreeArc.
 - [ ] **`rep`**: deduplicazione classica FreeArc.
@@ -54,7 +57,7 @@
   - `fg-03.bin`: **5.229 file + 151 dir (517,13 MiB)** estratti e verificati CRC-32 (`0x0895171b`) in **9,9 s (52,2 MiB/s)** con `srep:m3yf` + `dispack070` + `delta` nativi in Rust!
 - [x] **Host CLS nativo (`ClsMain` ABI)**: caricamento dinamico via `libloading` di `cls-*.dll` (Windows) e `cls-*.so`/`.dylib` (Unix) senza overhead di spawn processo (`farc-cls/src/cls_host.rs`).
 - [x] **Cancellazione pulita (`SIGINT` / `SIGTERM`)**: handler `ctrlc` + flag atomico cooperativo in `farc-core` e `farc-cls` che termina subito i worker figli/Wine (`child.kill()`) e ripulisce le directory temporanee RAII (exit code `130`).
-- [ ] **Test end-to-end su `fg-02.bin` / `fg-01.bin`**: estrazione completa e verifica MD5/CRC finale (`fitgirl.md5`).
+- [ ] **Test end-to-end su `fg-01.bin` + verifica MD5 (`fitgirl.md5`)**: `fg-04.bin`, `fg-03.bin` e `fg-02.bin` già validati 100% nativi; resta `fg-01.bin` (`xt3azp+xt+srep:m3yf+magic2`, 25,79 GiB).
 - [ ] **Archivi cifrati & password**: decifratura header/blocchi FreeArc (AES / Twofish / Serpent) con `--password`, `FARC_PASSWORD` o stdin.
 
 ---

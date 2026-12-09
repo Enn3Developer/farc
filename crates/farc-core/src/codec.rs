@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, SrepCodec};
+use crate::codecs::{DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, RzCodec, SrepCodec};
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
 
@@ -205,6 +205,10 @@ impl CodecRegistry {
         registry.register(exe.clone());
         registry.register_alias("bcj", exe);
         registry.register(Arc::new(SrepCodec::new()));
+        let rz = Arc::new(RzCodec);
+        registry.register(rz.clone());
+        registry.register_alias("rzs", rz.clone());
+        registry.register_alias("rzw", rz);
         let weak_map = Arc::downgrade(&registry.codecs);
         registry.register(Arc::new(FourByFourCodec::new(weak_map)));
         registry

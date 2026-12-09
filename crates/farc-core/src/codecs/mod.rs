@@ -9,4 +9,5 @@ pub use delta::DeltaCodec;
 pub use dispack::{DisPackCodec, dis_unfilter};
 pub use exe::{ExeCodec, x86_convert};
 pub use four_by_four::{FourByFourCodec, parse_4x4_params};
+pub use rz::{RzCodec, decode_rz_stream};
 pub use srep::{SREP_SIGNATURE, SrepCodec};
