@@ -12,8 +12,9 @@
 mod dxt;
 mod img2d;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind};
 use crate::error::{FarcError, Result};
@@ -59,17 +60,21 @@ pub(crate) const INIT_CDF32: [u16; 33] = [
 ];
 
 #[inline(always)]
-pub(crate) fn cost_for_q13(idx: usize) -> u64 {
+pub(crate) fn cost_table() -> &'static [u16; 8192] {
     static TABLE: OnceLock<Box<[u16; 8192]>> = OnceLock::new();
-    let tbl = TABLE.get_or_init(|| {
+    TABLE.get_or_init(|| {
         let mut t = Box::new([0u16; 8192]);
         t[0] = 65535;
         for i in 1..8192 {
             t[i] = (-4096.0 * (i as f64 / 8192.0).log2()).round() as u16;
         }
         t
-    });
-    tbl[idx.min(8191)] as u64
+    })
+}
+
+#[inline(always)]
+pub(crate) fn cost_for_q13(idx: usize) -> u64 {
+    cost_table()[idx.min(8191)] as u64
 }
 
 const DXT_STRIDE_MULT: [isize; 3] = [2, 4, 4];
@@ -106,14 +111,12 @@ const DIST_BITS: [u8; 31] = [
 
 /// Position context row for each `block_type` (0..=36).
 fn pos_ctx_for(block_type: usize, rel_pos: usize) -> usize {
-    if block_type == 3 {
-        return [58, 59, 60][rel_pos % 3];
-    }
     let mask = POS_MASK_TBL[block_type.min(36)] as usize;
     let idx = rel_pos & mask;
     match block_type {
         1 => 55,
         2 => [56, 57][idx],
+        3 => 58,
         4 => [61, 62, 63, 64][idx],
         5 => [31, 32, 33, 34, 35, 36, 37, 38][idx],
         6 => [
@@ -197,6 +200,7 @@ pub(crate) struct Rans<'a> {
     data: &'a [u8],
     pub(crate) pos: usize,
     pub(crate) state: u32,
+    cost_tbl: &'static [u16; 8192],
 }
 
 impl<'a> Rans<'a> {
@@ -209,11 +213,21 @@ impl<'a> Rans<'a> {
             data,
             pos: 4,
             state,
+            cost_tbl: cost_table(),
         })
     }
 
     #[inline(always)]
     fn renorm(&mut self) -> Result<()> {
+        if self.state < RANS_L {
+            self.renorm_slow()?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn renorm_slow(&mut self) -> Result<()> {
         while self.state < RANS_L {
             if self.pos >= self.data.len() {
                 return Err(FarcError::UnexpectedEof("LOLZ rANS bitstream"));
@@ -391,14 +405,38 @@ impl<'a> Rans<'a> {
     #[inline(always)]
     fn update_cdf<const N: usize>(cdf: &mut [u16], sym: usize, shift: u32) {
         let step = (1i32 << shift) / (N as i32);
+        let cdf_slice = &mut cdf[..N];
         for i in 1..N {
-            let tgt = if i <= sym {
-                (i as i32) * step
-            } else {
-                32767 + (i as i32) * step
-            };
-            let delta = (tgt - cdf[i] as i32) >> shift;
-            cdf[i] = (cdf[i] as i32 + delta) as u16;
+            let tgt = (i as i32) * step + if i > sym { 32767 } else { 0 };
+            let cur = cdf_slice[i] as i32;
+            cdf_slice[i] = (cur + ((tgt - cur) >> shift)) as u16;
+        }
+    }
+
+    #[inline(always)]
+    fn find_sym<const N: usize>(cdf: &[u16], rem: u32) -> usize {
+        if N == 16 {
+            let mut s = 0usize;
+            if (cdf[s + 8] as u32) <= rem { s += 8; }
+            if (cdf[s + 4] as u32) <= rem { s += 4; }
+            if (cdf[s + 2] as u32) <= rem { s += 2; }
+            if (cdf[s + 1] as u32) <= rem { s += 1; }
+            s
+        } else if N == 32 {
+            let mut s = 0usize;
+            if (cdf[s + 16] as u32) <= rem { s += 16; }
+            if (cdf[s + 8] as u32) <= rem { s += 8; }
+            if (cdf[s + 4] as u32) <= rem { s += 4; }
+            if (cdf[s + 2] as u32) <= rem { s += 2; }
+            if (cdf[s + 1] as u32) <= rem { s += 1; }
+            s
+        } else {
+            let mut s = 0usize;
+            let slice = &cdf[1..N];
+            for &v in slice {
+                s += usize::from((v as u32) <= rem);
+            }
+            s
         }
     }
 
@@ -411,10 +449,7 @@ impl<'a> Rans<'a> {
     ) -> Result<(usize, u64)> {
         let rem = self.state & 0x7fff;
         let q = self.state >> 15;
-        let mut s = 0usize;
-        while s < N - 1 && (cdf[s + 1] as u32) <= rem {
-            s += 1;
-        }
+        let s = Self::find_sym::<N>(cdf, rem);
         let lo = cdf[s] as u32;
         let hi = cdf[s + 1] as u32;
         let freq = hi - lo;
@@ -422,7 +457,7 @@ impl<'a> Rans<'a> {
         Self::update_cdf::<N>(cdf, s, shift);
         self.renorm()?;
         let cost = if need_cost {
-            cost_for_q13((freq >> 2) as usize)
+            self.cost_tbl[((freq >> 2) as usize).min(8191)] as u64
         } else {
             0
         };
@@ -554,10 +589,7 @@ impl<'a> Rans<'a> {
 
         let rem = self.state & 0x7fff;
         let q = self.state >> 15;
-        let mut s = 0usize;
-        while s < 15 && (mixed[s + 1] as u32) <= rem {
-            s += 1;
-        }
+        let s = Self::find_sym::<16>(&mixed, rem);
         let lo = mixed[s] as u32;
         let hi = mixed[s + 1] as u32;
         self.state = q * (hi - lo) + (rem - lo);
@@ -1184,15 +1216,42 @@ impl CoreModels {
                 };
 
                 let d_usize = dist as usize;
-                if d_usize >= out.len() {
+                out.reserve(mlen);
+                if d_usize < out.len() {
+                    if d_usize == 0 {
+                        let b = out[out.len() - 1];
+                        out.resize(out.len() + mlen, b);
+                    } else if d_usize + 1 >= mlen {
+                        let src = out.len() - d_usize - 1;
+                        out.extend_from_within(src..src + mlen);
+                    } else {
+                        let period = d_usize + 1;
+                        let mut rem = mlen;
+                        while rem > 0 {
+                            let take = rem.min(period);
+                            let src = out.len() - period;
+                            out.extend_from_within(src..src + take);
+                            rem -= take;
+                        }
+                    }
+                } else if d_usize - out.len() < 0x20000 {
+                    // LOLZ pre-zeros 128 KiB before position 0 of each mtt1 chunk's ring buffer.
+                    for _ in 0..mlen {
+                        let b = if d_usize < out.len() {
+                            out[out.len() - d_usize - 1]
+                        } else {
+                            0u8
+                        };
+                        out.push(b);
+                    }
+                } else {
                     return Err(FarcError::CorruptedBlock {
                         offset: out.len() as u64,
-                        reason: format!("LOLZ match distance {d_usize} exceeds output length {}", out.len()),
+                        reason: format!(
+                            "LOLZ match distance {d_usize} exceeds output length {}",
+                            out.len()
+                        ),
                     });
-                }
-                for _ in 0..mlen {
-                    let b = out[out.len() - d_usize - 1];
-                    out.push(b);
                 }
                 prev_byte = *out.last().unwrap() as usize;
             }
@@ -1208,9 +1267,10 @@ pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> R
     let mut core = CoreModels::new();
     let mut rep = [0u32; 22];
     let mut lz_state = 0usize;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(hdr.chunk_size as usize);
     let mut raw_off = 0usize;
 
+    let mut blk_idx = 0usize;
     while raw_off < raw_data.len() {
         let sub = hdr_model.decode(&mut hdr_rc)?;
         let comp_len = sub.comp_size as usize;
@@ -1223,8 +1283,19 @@ pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> R
         if sub.block_type == 0x3f {
             out.extend_from_slice(comp);
         } else {
-            core.decode_subblock(hdr, sub, comp, &mut out, &mut rep, &mut lz_state)?;
+            core.decode_subblock(hdr, sub, comp, &mut out, &mut rep, &mut lz_state)
+                .map_err(|e| {
+                    FarcError::CorruptedBlock {
+                        offset: out.len() as u64,
+                        reason: format!(
+                            "blk#{blk_idx} bt={} orig={} comp={} stride={} sel_c={:#x} sel_a={:#x} sel_i={:#x}: {e}",
+                            sub.block_type, sub.orig_size, sub.comp_size, sub.stride,
+                            core.sel_dxt_color, core.sel_dxt_alpha, core.sel_img2d
+                        ),
+                    }
+                })?;
         }
+        blk_idx += 1;
     }
 
     Ok(out)
@@ -1258,7 +1329,6 @@ impl CodecDecoder for LolzCodec {
             )));
         }
 
-        let mut total_written = 0u64;
         let read_chunk = |inp: &mut dyn Read| -> Result<Option<(Vec<u8>, Vec<u8>)>> {
             let mut len_buf = [0u8; 4];
             inp.read_exact(&mut len_buf)?;
@@ -1286,44 +1356,117 @@ impl CodecDecoder for LolzCodec {
             return Ok(decoded.len() as u64);
         }
 
+        // Streaming mtt1 worker pool: reader -> bounded work queue -> N workers -> ordered writer.
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .clamp(1, 4);
-        let mut pending = vec![first, second.unwrap()];
+            .clamp(1, 6);
 
-        loop {
-            while pending.len() < workers {
-                match read_chunk(input)? {
-                    Some(c) => pending.push(c),
-                    None => break,
+        let mut total_written = 0u64;
+        let (tx_work, rx_work) = mpsc::sync_channel::<(usize, Vec<u8>, Vec<u8>)>(workers);
+        let (tx_done, rx_done) = mpsc::sync_channel::<(usize, Result<Vec<u8>>)>(workers);
+        let rx_work = Arc::new(Mutex::new(rx_work));
+
+        let write_result: Result<u64> = std::thread::scope(|s| {
+            // Spawn N decode workers pulling chunks dynamically (work-stealing).
+            for _ in 0..workers {
+                let rx_w = Arc::clone(&rx_work);
+                let tx_d = tx_done.clone();
+                let hdr_ref = &hdr;
+                s.spawn(move || loop {
+                    let item = {
+                        let guard = rx_w.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok((seq, rc_data, raw_data)) = item else {
+                        break;
+                    };
+                    let res = decode_mtt1_chunk(hdr_ref, &rc_data, &raw_data);
+                    if tx_d.send((seq, res)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx_done);
+
+            // Push already-read first two chunks, then stream the rest while draining ready outputs.
+            let mut next_in = 0usize;
+            let mut next_out = 0usize;
+            let mut reorder: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+            let mut eof = false;
+
+            let mut preloaded = std::collections::VecDeque::from([first, second.unwrap()]);
+
+            while !eof || next_out < next_in {
+                // Feed workers without blocking if outputs are ready to be drained.
+                while !eof && (next_in - next_out) < workers * 2 {
+                    let next_chunk = if let Some(c) = preloaded.pop_front() {
+                        Some(c)
+                    } else {
+                        read_chunk(input)?
+                    };
+                    match next_chunk {
+                        Some((rc_data, raw_data)) => {
+                            let seq = next_in;
+                            next_in += 1;
+                            // Try non-blocking send first; if full, drain completed chunks before blocking.
+                            match tx_work.try_send((seq, rc_data, raw_data)) {
+                                Ok(()) => {}
+                                Err(mpsc::TrySendError::Full(item)) => {
+                                    while let Ok((dseq, dres)) = rx_done.try_recv() {
+                                        reorder.insert(dseq, dres?);
+                                        while let Some(buf) = reorder.remove(&next_out) {
+                                            output.write_all(&buf)?;
+                                            total_written += buf.len() as u64;
+                                            next_out += 1;
+                                        }
+                                    }
+                                    let _ = tx_work.send(item);
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    eof = true;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            eof = true;
+                            break;
+                        }
+                    }
+                }
+
+                if eof {
+                    break;
+                }
+
+                // Wait for at least one chunk to finish if we hit the in-flight cap.
+                if let Ok((dseq, dres)) = rx_done.recv() {
+                    reorder.insert(dseq, dres?);
+                    while let Some(buf) = reorder.remove(&next_out) {
+                        output.write_all(&buf)?;
+                        total_written += buf.len() as u64;
+                        next_out += 1;
+                    }
                 }
             }
-            if pending.is_empty() {
-                break;
-            }
-            let batch = std::mem::take(&mut pending);
-            let results: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
-                let handles: Vec<_> = batch
-                    .into_iter()
-                    .map(|(rc_data, raw_data)| {
-                        let hdr_ref = &hdr;
-                        s.spawn(move || decode_mtt1_chunk(hdr_ref, &rc_data, &raw_data))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("LOLZ worker thread panicked"))
-                    .collect()
-            });
-            for res in results {
-                let decoded = res?;
-                output.write_all(&decoded)?;
-                total_written += decoded.len() as u64;
-            }
-        }
 
-        Ok(total_written)
+            drop(tx_work);
+
+            // Drain all remaining decoded chunks in order.
+            for (dseq, dres) in rx_done {
+                reorder.insert(dseq, dres?);
+                while let Some(buf) = reorder.remove(&next_out) {
+                    output.write_all(&buf)?;
+                    total_written += buf.len() as u64;
+                    next_out += 1;
+                }
+            }
+
+            Ok(total_written)
+        });
+
+        write_result
     }
 }
 
@@ -1373,7 +1516,9 @@ mod tests {
         use std::time::Instant;
 
         let t0 = Instant::now();
-        let mut f = BufReader::new(File::open("/tmp/re_lolz/chunk0.lolz").unwrap());
+        let in_path = std::env::var("LOLZ_IN").unwrap_or_else(|_| "/tmp/re_lolz/chunk0.lolz".to_string());
+        let out_path = std::env::var("LOLZ_OUT").unwrap_or_else(|_| "/tmp/re_lolz/chunk0.out".to_string());
+        let mut f = BufReader::new(File::open(&in_path).unwrap());
         let hdr = LolzHeader::parse(&mut f).unwrap().unwrap();
         let mut len_buf = [0u8; 4];
         f.read_exact(&mut len_buf).unwrap();
@@ -1385,7 +1530,7 @@ mod tests {
         let mut raw_data = vec![0u8; raw_len];
         f.read_exact(&mut raw_data).unwrap();
 
-        let oracle = std::fs::read("/tmp/re_lolz/chunk0.out").unwrap();
+        let oracle = std::fs::read(&out_path).unwrap();
 
         let mut hdr_rc = Rans::new(&rc_data).unwrap();
         let mut hdr_model = SubBlockHeaderModel::new();
@@ -1443,6 +1588,70 @@ mod tests {
             "BIT-EXACT MATCH on all {blk} sub-blocks ({} bytes) in {dt:.2}s ({:.1} MiB/s)!",
             out.len(),
             (out.len() as f64 / (1024.0 * 1024.0)) / dt
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lolz_fg01_chunks() {
+        use std::fs::File;
+        use std::io::{BufReader, Seek, SeekFrom};
+        use std::time::Instant;
+
+        let path = "/home/enn3/tmp/Bloodborne [FitGirl Repack]/fg-01.bin";
+        let mut f = BufReader::new(File::open(path).unwrap());
+        f.seek(SeekFrom::Start(0x1f)).unwrap();
+        let hdr = LolzHeader::parse(&mut f).unwrap().unwrap();
+
+        let mut chunks = Vec::new();
+        for _ in 0..6 {
+            let mut lb = [0u8; 4];
+            f.read_exact(&mut lb).unwrap();
+            let rc_len = u32::from_le_bytes(lb) as usize;
+            if rc_len == 0 {
+                break;
+            }
+            let mut rc = vec![0u8; rc_len];
+            f.read_exact(&mut rc).unwrap();
+            f.read_exact(&mut lb).unwrap();
+            let raw_len = u32::from_le_bytes(lb) as usize;
+            let mut raw = vec![0u8; raw_len];
+            f.read_exact(&mut raw).unwrap();
+            chunks.push((rc, raw));
+        }
+
+        // 1) Single-thread on chunk 0 (512 MiB)
+        let t0 = Instant::now();
+        let out0 = decode_mtt1_chunk(&hdr, &chunks[0].0, &chunks[0].1).unwrap();
+        let dt1 = t0.elapsed().as_secs_f64();
+        let crc0 = crc32fast::hash(&out0);
+        eprintln!(
+            "[1T] chunk0: {} bytes in {dt1:.2}s => {:.1} MiB/s ({:.1} MB/s) crc32={crc0:#010x}",
+            out0.len(),
+            (out0.len() as f64 / (1024.0 * 1024.0)) / dt1,
+            (out0.len() as f64 / 1_000_000.0) / dt1,
+        );
+        drop(out0);
+
+        // 2) Multi-thread on all 6 chunks (3 GiB) using parallel workers
+        let t1 = Instant::now();
+        let total_bytes: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .iter()
+                .map(|(rc, raw)| {
+                    let h = &hdr;
+                    s.spawn(move || decode_mtt1_chunk(h, rc, raw).unwrap().len())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        let dt_mt = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "[6T] 6 chunks: {} bytes ({:.2} GiB) in {dt_mt:.2}s => {:.1} MiB/s ({:.1} MB/s)!",
+            total_bytes,
+            total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            (total_bytes as f64 / (1024.0 * 1024.0)) / dt_mt,
+            (total_bytes as f64 / 1_000_000.0) / dt_mt,
         );
     }
 }

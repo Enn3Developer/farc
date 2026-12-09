@@ -72,18 +72,28 @@ fn read_buf_u8(buf: &[u8], pos: isize) -> u8 {
 
 #[inline(always)]
 fn read_buf_u16(buf: &[u8], pos: isize) -> u16 {
-    let b0 = read_buf_u8(buf, pos) as u16;
-    let b1 = read_buf_u8(buf, pos + 1) as u16;
-    b0 | (b1 << 8)
+    if pos >= 0 && (pos as usize) + 2 <= buf.len() {
+        let p = pos as usize;
+        u16::from_le_bytes([buf[p], buf[p + 1]])
+    } else {
+        let b0 = read_buf_u8(buf, pos) as u16;
+        let b1 = read_buf_u8(buf, pos + 1) as u16;
+        b0 | (b1 << 8)
+    }
 }
 
 #[inline(always)]
 fn read_buf_u32(buf: &[u8], pos: isize) -> u32 {
-    let b0 = read_buf_u8(buf, pos) as u32;
-    let b1 = read_buf_u8(buf, pos + 1) as u32;
-    let b2 = read_buf_u8(buf, pos + 2) as u32;
-    let b3 = read_buf_u8(buf, pos + 3) as u32;
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if pos >= 0 && (pos as usize) + 4 <= buf.len() {
+        let p = pos as usize;
+        u32::from_le_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]])
+    } else {
+        let b0 = read_buf_u8(buf, pos) as u32;
+        let b1 = read_buf_u8(buf, pos + 1) as u32;
+        let b2 = read_buf_u8(buf, pos + 2) as u32;
+        let b3 = read_buf_u8(buf, pos + 3) as u32;
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
 }
 
 #[inline(always)]
@@ -129,12 +139,23 @@ fn argmin_u8_8(pal: &[u8; 8], target: u32) -> usize {
     let t = target as i32;
     let mut best_i = 0usize;
     let mut best_d = (pal[0] as i32 - t).abs();
-    for i in 1..8 {
-        let d = (pal[i] as i32 - t).abs();
-        if d < best_d {
-            best_d = d;
-            best_i = i;
-        }
+    macro_rules! step {
+        ($i:expr) => {
+            let d = (pal[$i] as i32 - t).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = $i;
+            }
+        };
+    }
+    step!(1);
+    step!(2);
+    step!(3);
+    step!(4);
+    step!(5);
+    step!(6);
+    if (pal[7] as i32 - t).abs() < best_d {
+        best_i = 7;
     }
     best_i
 }
@@ -142,16 +163,13 @@ fn argmin_u8_8(pal: &[u8; 8], target: u32) -> usize {
 #[inline(always)]
 fn argmin_u8_4(pal: &[u8; 4], target: u32) -> usize {
     let t = (target & 0xff) as i32;
-    let mut best_i = 0usize;
-    let mut best_d = (pal[0] as i32 - t).abs();
-    for i in 1..4 {
-        let d = (pal[i] as i32 - t).abs();
-        if d < best_d {
-            best_d = d;
-            best_i = i;
-        }
-    }
-    best_i
+    let d0 = (pal[0] as i32 - t).abs();
+    let d1 = (pal[1] as i32 - t).abs();
+    let d2 = (pal[2] as i32 - t).abs();
+    let d3 = (pal[3] as i32 - t).abs();
+    let (bi01, bd01) = if d1 < d0 { (1usize, d1) } else { (0usize, d0) };
+    let (bi23, bd23) = if d3 < d2 { (3usize, d3) } else { (2usize, d2) };
+    if bd23 < bd01 { bi23 } else { bi01 }
 }
 
 /// Expand RGB565 into `0x00RRGGBB` with R in 0..31, G in 0..63, B in 0..31.
@@ -580,7 +598,7 @@ impl DxtModels {
         } else {
             let d = (known.0 as i32) - (known.1 as i32);
             let avg = ((known.0 + known.1) >> 1) as u8;
-            let sign = u32::from(d < 0);
+            let sign = u32::from(d <= 0);
             let adiff = d.unsigned_abs() as u8;
             (avg, sign, adiff)
         };
@@ -626,7 +644,7 @@ impl DxtModels {
         } else {
             let d = (known.0 as i32) - (known.1 as i32);
             let avg = ((known.0 + known.1) >> 1) as u8;
-            let sign = u32::from(d < 0);
+            let sign = u32::from(d <= 0);
             let adiff = d.unsigned_abs() as u8;
             (avg, sign, adiff)
         };
@@ -645,8 +663,8 @@ impl DxtModels {
             need_cost,
         )?;
         let c_pavg = ((ctx.pred_a0 + ctx.pred_a1) >> 5) as usize;
-        let c_ld7 = c_ld.min(7);
-        let (avg, c3) = self.am2_avg.run(rc, c_pavg * 8 + c_ld7, decode, k_avg, need_cost)?;
+        let c_adiff_hi = bsr_p1((adiff >> 4) as u32).min(7);
+        let (avg, c3) = self.am2_avg.run(rc, c_pavg * 8 + c_adiff_hi, decode, k_avg, need_cost)?;
 
         let mut diff = adiff as i32;
         if sign != 0 {

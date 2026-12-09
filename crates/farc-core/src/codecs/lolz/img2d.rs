@@ -580,22 +580,32 @@ impl Img2dModels {
     // -----------------------------------------------------------------------
 
     #[inline(always)]
-    fn fixed_grad_ctx(bpp: usize, buf: &[u8], pos: usize, stride_neg: isize) -> ([u8; 4], usize) {
+    fn fixed_grad_ctx(
+        bpp: usize,
+        buf: &[u8],
+        pos: usize,
+        stride_neg: isize,
+    ) -> ([u8; 4], [u8; 4], usize, usize, usize) {
         let p = pos as isize;
         let n = bpp as isize;
         let mut left = [0u8; 4];
+        let mut top = [0u8; 4];
         let mut zgrad = [0u8; 4];
         let mut or_left = 0u32;
         let mut or_z = 0u32;
         for c in 0..bpp {
             let l = read_buf_u8(buf, p - n + c as isize);
             let l2 = read_buf_u8(buf, p - 2 * n + c as isize);
-            let tl = if stride_neg != 0 {
-                read_buf_u8(buf, p + stride_neg - n + c as isize)
+            let (tl, t) = if stride_neg != 0 {
+                (
+                    read_buf_u8(buf, p + stride_neg - n + c as isize),
+                    read_buf_u8(buf, p + stride_neg + c as isize),
+                )
             } else {
-                l2
+                (l2, l)
             };
             left[c] = l;
+            top[c] = t;
             or_left |= l as u32;
             let g = (((l as u16).wrapping_mul(2))
                 .wrapping_sub(l2 as u16)
@@ -617,7 +627,7 @@ impl Img2dModels {
             (k, m)
         };
         let ctx = ((c_left * 8 + c_glen) << bpp) | c_gmask;
-        (left, ctx)
+        (left, top, ctx, c_glen, c_gmask)
     }
 
     fn fixed_1b(
@@ -630,7 +640,7 @@ impl Img2dModels {
         known: u8,
         need_cost: bool,
     ) -> Result<([u8; 4], u64)> {
-        let (left, ctx) = Self::fixed_grad_ctx(1, buf, pos, stride_neg);
+        let (left, _top, ctx, _c_glen, _c_gmask) = Self::fixed_grad_ctx(1, buf, pos, stride_neg);
         let kz = zigzag_u8_from_i8(known.wrapping_sub(left[0]) as i8) as u32;
         let kn = bsr_p1(kz);
         let (n, mut cost) = if decode {
@@ -670,7 +680,7 @@ impl Img2dModels {
         known: [u8; 4],
         need_cost: bool,
     ) -> Result<([u8; 4], u64)> {
-        let (left, ctx) = Self::fixed_grad_ctx(2, buf, pos, stride_neg);
+        let (left, _top, ctx, _c_glen, _c_gmask) = Self::fixed_grad_ctx(2, buf, pos, stride_neg);
         let kz0 = zigzag_u8_from_i8(known[0].wrapping_sub(left[0]) as i8) as u32;
         let kz1 = zigzag_u8_from_i8(known[1].wrapping_sub(left[1]) as i8) as u32;
         let kn = bsr_p1(kz0 | kz1);
@@ -724,11 +734,16 @@ impl Img2dModels {
         known: [u8; 4],
         need_cost: bool,
     ) -> Result<([u8; 4], u64)> {
-        let (left, ctx) = Self::fixed_grad_ctx(3, buf, pos, stride_neg);
+        let (left, top, ctx, c_glen, c_gmask) = Self::fixed_grad_ctx(3, buf, pos, stride_neg);
+        let pred = [
+            (((left[0] as u16) + (top[0] as u16) + 1) >> 1) as u8,
+            (((left[1] as u16) + (top[1] as u16) + 1) >> 1) as u8,
+            (((left[2] as u16) + (top[2] as u16) + 1) >> 1) as u8,
+        ];
         let kz = [
-            zigzag_u8_from_i8(known[0].wrapping_sub(left[0]) as i8) as u32,
-            zigzag_u8_from_i8(known[1].wrapping_sub(left[1]) as i8) as u32,
-            zigzag_u8_from_i8(known[2].wrapping_sub(left[2]) as i8) as u32,
+            zigzag_u8_from_i8(known[0].wrapping_sub(pred[0]) as i8) as u32,
+            zigzag_u8_from_i8(known[1].wrapping_sub(pred[1]) as i8) as u32,
+            zigzag_u8_from_i8(known[2].wrapping_sub(pred[2]) as i8) as u32,
         ];
         let kn = bsr_p1(kz[0] | kz[1] | kz[2]);
         let (n, mut cost) = if decode {
@@ -738,13 +753,27 @@ impl Img2dModels {
         };
         let mut v = [0u32; 3];
         if n > 0 {
-            let mut prev = 0usize;
-            for step in 0..n {
-                let bp = n - 1 - step;
+            let bp0 = n - 1;
+            let ks0 = ((((kz[2] >> bp0) & 1) << 2)
+                | (((kz[1] >> bp0) & 1) << 1)
+                | ((kz[0] >> bp0) & 1)) as usize;
+            let idx0 = c_glen * 512 + bp0 * 8 + c_gmask;
+            let (s0, cs0) = if decode {
+                rc.dec_cdf8_cost(&mut self.fix3.plane_cdf[idx0], 8, need_cost)?
+            } else {
+                (ks0, Rans::cost_cdf8(&mut self.fix3.plane_cdf[idx0], ks0, 8))
+            };
+            cost += cs0;
+            v[0] = (s0 & 1) as u32;
+            v[1] = ((s0 >> 1) & 1) as u32;
+            v[2] = ((s0 >> 2) & 1) as u32;
+            let mut or_mask = s0;
+            let base = c_glen * 512 + s0 * 64;
+            for bp in (0..bp0).rev() {
                 let ks = ((((kz[2] >> bp) & 1) << 2)
                     | (((kz[1] >> bp) & 1) << 1)
                     | ((kz[0] >> bp) & 1)) as usize;
-                let idx = ((n - 1) * 64 + step * 8 + prev) % 4096;
+                let idx = base + bp * 8 + or_mask;
                 let (s, cs) = if decode {
                     rc.dec_cdf8_cost(&mut self.fix3.plane_cdf[idx], 8, need_cost)?
                 } else {
@@ -754,13 +783,20 @@ impl Img2dModels {
                 v[0] = (v[0] << 1) | ((s & 1) as u32);
                 v[1] = (v[1] << 1) | (((s >> 1) & 1) as u32);
                 v[2] = (v[2] << 1) | (((s >> 2) & 1) as u32);
-                prev = s;
+                or_mask |= s;
             }
         }
+        let unzig_add = |val: u32, l: u8, t: u8| -> u8 {
+            let mask = if (val & 1) != 0 { u32::MAX } else { 0 };
+            ((((val ^ mask) | 1)
+                .wrapping_add(l as u32)
+                .wrapping_add(t as u32))
+                >> 1) as u8
+        };
         let out = [
-            left[0].wrapping_add(unzigzag_i8_from_u8(v[0] as u8) as u8),
-            left[1].wrapping_add(unzigzag_i8_from_u8(v[1] as u8) as u8),
-            left[2].wrapping_add(unzigzag_i8_from_u8(v[2] as u8) as u8),
+            unzig_add(v[0], left[0], top[0]),
+            unzig_add(v[1], left[1], top[1]),
+            unzig_add(v[2], left[2], top[2]),
             0,
         ];
         Ok((out, cost))
@@ -776,7 +812,7 @@ impl Img2dModels {
         known: [u8; 4],
         need_cost: bool,
     ) -> Result<([u8; 4], u64)> {
-        let (left, ctx) = Self::fixed_grad_ctx(4, buf, pos, stride_neg);
+        let (left, _top, ctx, _c_glen, _c_gmask) = Self::fixed_grad_ctx(4, buf, pos, stride_neg);
         let kz = [
             zigzag_u8_from_i8(known[0].wrapping_sub(left[0]) as i8) as u32,
             zigzag_u8_from_i8(known[1].wrapping_sub(left[1]) as i8) as u32,

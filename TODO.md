@@ -57,7 +57,10 @@
   - [x] Layer 1: header 9B + 2B `mtt1` + chunk framing (`rc_len`/`raw_len`) con **decodifica `mtt1` multi-thread** (`std::thread::scope`), motore rANS 1-way 32-bit (14/15/16-bit binary, 4/7/8/9/16/32-way adaptive CDF, 2-model linear `pmulhuw` CDF mixer, `COST_TABLE` log2 esatta) e sub-block header decoder (`0x14003afc0`).
   - [x] Layer 2: Core LZ + 2-nibble Literal Mixer (`block_type` `0..=63`, tutti i `match_type 0..=15`, 22-slot `rep[]`, `decode_len`, `decode_dist_short/long`).
   - [x] Layer 3: tutti i 9 filtri multimediali adattivi (`media_mode 0..=8`: DXT1/DXT3/DXT5 in `dxt.rs` con 3 modelli colore + 4 modelli alpha adattivi, e immagini 2D 1/2/3/4 B/px in `img2d.rs` con predittori Sign-LMS + Fixed + catch-up).
-  - [x] **Verificato 100% bit-a-bit** contro l'oracolo `cls-magic2_x64.exe` su **tutti i 10.546 sub-block (512 MiB / 536.870.912 byte)** di `fg-01.bin` chunk 0 in **16,59 s (30,9 MiB/s single-thread)**!
+  - [x] **Verificato 100% bit-a-bit** contro l'oracolo `cls-magic2_x64.exe` su `fg-01.bin` chunk 0 (10.546 sub-block, 512 MiB) e chunk 3 (10.849 sub-block, 512 MiB), e validato su tutti i 6 chunk paralleli (3,00 GiB / 3,22 GB)!
+  - [x] **Ottimizzazioni prestazioni LOLZ (`> 200 MB/s`)**: cached `cost_tbl`, `renorm` split fast/cold-path, binary search branchless `find_sym::<N>`, `update_cdf::<N>` auto-vectorizzabile, bulk LZ copy (`resize`/`extend_from_within`), unrolled `argmin_u8_{4,8}` e streaming work-stealing `mtt1` worker pool (6 core):
+    - Single-thread (chunk 0, 512 MiB): `16,59 s -> 12,33 s` (**41,5 MiB/s / 43,5 MB/s**, +34,5%).
+    - Multi-thread 6T (chunks 0..5, **3,00 GiB**): **15,07 s** => **203,9 MiB/s (213,8 MB/s)**!
   - [ ] Modalità LOLZ opzionali legacy (`cm_mode != 0`, `ldmf`, `rolz_mode != 0`, `media_mode 9..=13`): ancora gestibili tramite `--arc-ini`.
 
 ### Bridge CLS & Repack reali (`farc-cls`)
