@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "farc-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "farc-cls"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "farc-core",
  "libc",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "farc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "libz-sys",
