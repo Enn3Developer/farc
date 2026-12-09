@@ -10,7 +10,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/enn3/farc"
+repository = "https://github.com/Enn3Developer/farc"
 description = "Blazingly fast, headless, cross-platform FreeArc (.arc) unpacker and repack pipeline runner"
 
 [workspace.dependencies]
