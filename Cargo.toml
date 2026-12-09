@@ -7,10 +7,12 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Enn3Developer/farc"
+readme = "README.md"
+keywords = ["freearc", "archive", "decompression", "lolz", "srep"]
 description = "Blazingly fast, headless, cross-platform FreeArc (.arc) unpacker and repack pipeline runner"
 
 [workspace.dependencies]

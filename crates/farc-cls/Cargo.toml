@@ -3,9 +3,14 @@ name = "farc-cls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["compression"]
+description = "FreeArc external compressor (arc.ini) and ClsMain native plugin bridge for farc-core"
 
 [dependencies]
-farc-core = { path = "../farc-core" }
+farc-core = { version = "1.1.0", path = "../farc-core" }
 libloading.workspace = true
 libc = "0.2"
 tracing.workspace = true

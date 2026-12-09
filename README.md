@@ -43,6 +43,10 @@ Full end-to-end extraction of a 4-volume FitGirl repack (**34,088 files, 31.6 GB
 Requires Rust 1.85+ (edition 2024):
 
 ```bash
+# Install from crates.io
+cargo install farc
+
+# Or build from source
 git clone https://github.com/Enn3Developer/farc.git
 cd farc
 
