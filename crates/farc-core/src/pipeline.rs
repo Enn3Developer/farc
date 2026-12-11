@@ -73,6 +73,9 @@ impl Default for ExtractOptions {
 /// Summary returned after a successful extraction.
 #[derive(Debug, Clone)]
 pub struct ExtractReport {
+    /// Extracted files whose content starts with a known binary-patch signature
+    /// ([`crate::postprocess::is_patch_signature`]); input for installer post-processing.
+    pub patch_files: Vec<PathBuf>,
     pub files_extracted: usize,
     pub files_skipped: usize,
     pub dirs_created: usize,
@@ -142,19 +145,32 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
     false
 }
 
+/// FreeArc/7-Zip filter semantics: a pattern without a path separator (e.g. `*.mp3`) matches
+/// the file name in any directory; patterns with a separator match the full path.
+fn filter_matches(pattern: &str, path: &str) -> bool {
+    if glob_match(pattern, path) {
+        return true;
+    }
+    if pattern.contains(['/', '\\']) {
+        return false;
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    glob_match(pattern, name)
+}
+
 fn should_extract_path(path: &str, options: &ExtractOptions) -> bool {
     let included = options.include_globs.is_empty()
         || options
             .include_globs
             .iter()
-            .any(|g| glob_match(g, path));
+            .any(|g| filter_matches(g, path));
     if !included {
         return false;
     }
     !options
         .exclude_globs
         .iter()
-        .any(|g| glob_match(g, path))
+        .any(|g| filter_matches(g, path))
 }
 
 /// Maximum sleep interval while blocked on a full/empty pipe when cancellation is enabled.
@@ -434,6 +450,7 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
     bytes_written_so_far: &mut u64,
     start_time: Instant,
     on_event: &mut F,
+    patch_files: &mut Vec<PathBuf>,
 ) -> Result<(usize, usize, usize)> {
     std::thread::scope(|scope| {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DiskCmd>(DISK_WRITER_QUEUE_BOUND);
@@ -580,6 +597,7 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
                 };
 
                 let write_this_file = selected && !skip_due_to_existing;
+                let sniff_path = write_this_file.then(|| dest_path.clone());
 
                 if write_this_file
                     && cmd_tx
@@ -616,6 +634,12 @@ fn write_solid_files<R: Read, F: FnMut(ProgressEvent)>(
                             return Err(FarcError::UnexpectedEof("solid data block stream"));
                         }
                         buf.truncate(n);
+                        if remaining == entry.size
+                            && let Some(path) = &sniff_path
+                            && crate::postprocess::is_patch_signature(&buf)
+                        {
+                            patch_files.push(path.clone());
+                        }
                         if let Some(ref mut acc) = crc_acc {
                             acc.update(&buf);
                         }
@@ -776,6 +800,7 @@ fn extract_single_block_stream<R, F>(
     total_bytes_written: &mut u64,
     start_time: Instant,
     on_event: &mut F,
+    patch_files: &mut Vec<PathBuf>,
 ) -> Result<(usize, usize, usize, u64)>
 where
     R: Read + Send,
@@ -887,6 +912,7 @@ where
             total_bytes_written,
             start_time,
             on_event,
+            patch_files,
         );
 
         // Drop final_reader so any upstream stage still writing gets BrokenPipe cleanly on error.
@@ -951,6 +977,7 @@ where
     F: FnMut(ProgressEvent),
 {
     let start_time = Instant::now();
+    let mut patch_files: Vec<PathBuf> = Vec::new();
     fs::create_dir_all(&options.output_dir)?;
 
     let hasher = meta.crc_poly.map(Crc32Hasher::from_poly);
@@ -995,6 +1022,7 @@ where
                 &mut total_bytes_written,
                 start_time,
                 &mut on_event,
+                &mut patch_files,
             )?;
             total_files_extracted += f_cnt;
             total_files_skipped += s_cnt;
@@ -1014,6 +1042,7 @@ where
             &mut total_bytes_written,
             start_time,
             &mut on_event,
+            &mut patch_files,
         )?;
         total_files_extracted += f_cnt;
         total_files_skipped += s_cnt;
@@ -1027,6 +1056,7 @@ where
     });
 
     Ok(ExtractReport {
+        patch_files,
         files_extracted: total_files_extracted,
         files_skipped: total_files_skipped,
         dirs_created: total_dirs_created,
@@ -1068,6 +1098,7 @@ where
         })?;
 
     let start_time = Instant::now();
+    let mut patch_files: Vec<PathBuf> = Vec::new();
     fs::create_dir_all(&options.output_dir)?;
 
     if is_cancelled(&options.cancel) {
@@ -1101,6 +1132,7 @@ where
             &mut total_bytes_written,
             start_time,
             &mut on_event,
+            &mut patch_files,
         )?
     } else {
         let (f_cnt, s_cnt, d_cnt, _consumed) = extract_single_block_stream(
@@ -1114,6 +1146,7 @@ where
             &mut total_bytes_written,
             start_time,
             &mut on_event,
+            &mut patch_files,
         )?;
         (f_cnt, s_cnt, d_cnt)
     };
@@ -1125,6 +1158,7 @@ where
     });
 
     Ok(ExtractReport {
+        patch_files,
         files_extracted,
         files_skipped,
         dirs_created,
@@ -1154,6 +1188,7 @@ where
     F: FnMut(ProgressEvent),
 {
     let start_time = Instant::now();
+    let mut patch_files: Vec<PathBuf> = Vec::new();
     fs::create_dir_all(&options.output_dir)?;
 
     let hasher = meta.crc_poly.map(Crc32Hasher::from_poly);
@@ -1198,6 +1233,7 @@ where
                 &mut total_bytes_written,
                 start_time,
                 &mut on_event,
+                &mut patch_files,
             )?;
             total_files_extracted += f_cnt;
             total_files_skipped += s_cnt;
@@ -1260,6 +1296,7 @@ where
             &mut total_bytes_written,
             start_time,
             &mut on_event,
+            &mut patch_files,
         )?;
 
         // Drain any unconsumed trailing bytes of this block so `stream_pos` stays aligned
@@ -1281,6 +1318,7 @@ where
     });
 
     Ok(ExtractReport {
+        patch_files,
         files_extracted: total_files_extracted,
         files_skipped: total_files_skipped,
         dirs_created: total_dirs_created,
@@ -1609,6 +1647,10 @@ mod tests {
         assert!(glob_match("**/XTOOL.EXE", "xt3/xtool.exe"));
         assert!(glob_match("file_?.bin", "file_1.bin"));
         assert!(!glob_match("file_?.bin", "file_10.bin"));
+        assert!(filter_matches("*.mp3", "soundtrack/original/mp3/01 Main Theme.mp3"));
+        assert!(filter_matches("*.MP3", "a\\b.mp3"));
+        assert!(!filter_matches("mp3/*.mp3", "soundtrack/original/mp3/01.mp3"));
+        assert!(filter_matches("**/mp3/*.mp3", "soundtrack/original/mp3/01.mp3"));
     }
 
     /// Forward-only reader (intentionally does NOT implement `Seek`) that yields small chunks

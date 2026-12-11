@@ -1905,6 +1905,31 @@ impl CodecDecoder for RzCodec {
             return Ok(0);
         }
 
+        // Check for 4-byte LE length-framed `rzw`/`rzwb` blocks: [comp_len: u32]["CM(\x05"...]
+        if raw.len() >= 8 && !raw.starts_with(&RZ_MAGIC) && raw[4..8] == RZ_MAGIC {
+            let mut total = 0u64;
+            let mut pos = 0usize;
+            while pos + 4 <= raw.len() {
+                let chunk_len =
+                    u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if chunk_len == 0 {
+                    break;
+                }
+                // FreeArc file-based framing may store either `payload_len` or `4 + payload_len`.
+                let payload_len = if pos + chunk_len <= raw.len() {
+                    chunk_len
+                } else if chunk_len >= 4 && pos + (chunk_len - 4) <= raw.len() {
+                    chunk_len - 4
+                } else {
+                    return Err(FarcError::UnexpectedEof("rzw framed block"));
+                };
+                total += decode_rz_stream(&raw[pos..pos + payload_len], output)?;
+                pos += payload_len;
+            }
+            return Ok(total);
+        }
+
         // Check for concatenated `rzs` framed blocks: [orig_size: u64][comp_size: u64]["CM(\x05"...]
         if raw.len() >= 20 && !raw.starts_with(&RZ_MAGIC) && raw[16..20] == RZ_MAGIC {
             let mut total = 0u64;

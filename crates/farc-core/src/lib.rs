@@ -6,6 +6,7 @@ pub mod events;
 pub mod format;
 pub mod method;
 pub mod pipeline;
+pub mod postprocess;
 
 pub use codec::{CodecDecoder, CodecInfo, CodecKind, CodecRegistry, LzmaCodec, StoringCodec};
 pub use codecs::{DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, SREP_SIGNATURE, SrepCodec};
@@ -21,6 +22,7 @@ pub use format::{
     open_archive_from_tail_with_options, open_archive_with_options,
 };
 pub use method::{CodecSpec, MethodChain};
+pub use postprocess::{PostprocessReport, apply_installer_patches};
 pub use pipeline::{
     discover_volumes,
     OverwriteMode,

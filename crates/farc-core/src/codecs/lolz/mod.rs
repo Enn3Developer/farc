@@ -1304,6 +1304,121 @@ pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> R
     Ok(out)
 }
 
+/// Streaming decoder for LOLZ `mtt1=false` (`mtt0`) mode.
+///
+/// Wire format after the 9-byte `LolzHeader`:
+/// - For each thread `t` in `0..hdr.threads`:
+///   - `buf_units: u16` (`raw_buf_cap = (buf_units as usize) << 16`)
+///   - `rc_len: u32`
+///   - `rc_data: [u8; rc_len]` (persistent sub-block header RC stream for thread `t`)
+/// - Repeated until `chunk_len == 0`:
+///   - `chunk_len: u32`
+///   - `raw_chunk: [u8; chunk_len]` (assigned round-robin to `t = chunk_idx % hdr.threads`)
+///
+/// Each thread maintains a persistent `SubBlockHeaderModel`, `CoreModels`, `rep`, `lz_state`,
+/// and sliding dictionary across its chunks.
+fn decode_mtt0_stream(
+    hdr: &LolzHeader,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+) -> Result<u64> {
+    let n_threads = (hdr.threads as usize).max(1);
+    let mut rc_bufs: Vec<Vec<u8>> = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let mut h6 = [0u8; 6];
+        input.read_exact(&mut h6)?;
+        let _buf_units = u16::from_le_bytes([h6[0], h6[1]]) as usize;
+        let rc_len = u32::from_le_bytes([h6[2], h6[3], h6[4], h6[5]]) as usize;
+        let mut rc_data = vec![0u8; rc_len];
+        input.read_exact(&mut rc_data)?;
+        rc_bufs.push(rc_data);
+    }
+
+    struct ThreadState<'a> {
+        hdr_rc: Rans<'a>,
+        hdr_model: SubBlockHeaderModel,
+        core: CoreModels,
+        rep: [u32; 22],
+        lz_state: usize,
+        out: Vec<u8>,
+        blk_idx: usize,
+    }
+
+    let dict_keep = ((hdr.dict_blocks as usize) * (16 * 1024 * 1024)).max(hdr.chunk_size as usize);
+    let pos_align = 1usize << (hdr.pos_bits as usize).min(12);
+    let mut states: Vec<ThreadState<'_>> = Vec::with_capacity(n_threads);
+    for rc_data in &rc_bufs {
+        states.push(ThreadState {
+            hdr_rc: Rans::new(rc_data)?,
+            hdr_model: SubBlockHeaderModel::new(),
+            core: CoreModels::new(),
+            rep: [0u32; 22],
+            lz_state: 0,
+            out: Vec::new(),
+            blk_idx: 0,
+        });
+    }
+
+    let mut total_written = 0u64;
+    let mut chunk_idx = 0usize;
+    let mut len_buf = [0u8; 4];
+
+    loop {
+        input.read_exact(&mut len_buf)?;
+        let raw_len = u32::from_le_bytes(len_buf) as usize;
+        if raw_len == 0 {
+            break;
+        }
+        let mut raw_data = vec![0u8; raw_len];
+        input.read_exact(&mut raw_data)?;
+
+        let st = &mut states[chunk_idx % n_threads];
+        let start_out = st.out.len();
+        let mut raw_off = 0usize;
+        while raw_off < raw_data.len() {
+            let sub = st.hdr_model.decode(&mut st.hdr_rc)?;
+            let comp_len = sub.comp_size as usize;
+            if raw_off + comp_len > raw_data.len() {
+                return Err(FarcError::UnexpectedEof("LOLZ mtt0 sub-block payload"));
+            }
+            let comp = &raw_data[raw_off..raw_off + comp_len];
+            raw_off += comp_len;
+
+            if sub.block_type == 0x3f {
+                st.out.extend_from_slice(comp);
+            } else {
+                st.core
+                    .decode_subblock(hdr, sub, comp, &mut st.out, &mut st.rep, &mut st.lz_state)
+                    .map_err(|e| FarcError::CorruptedBlock {
+                        offset: total_written + (st.out.len() - start_out) as u64,
+                        reason: format!(
+                            "mtt0 blk#{} bt={} orig={} comp={} stride={}: {e}",
+                            st.blk_idx, sub.block_type, sub.orig_size, sub.comp_size, sub.stride
+                        ),
+                    })?;
+            }
+            st.blk_idx += 1;
+        }
+
+        let produced = &st.out[start_out..];
+        output.write_all(produced)?;
+        total_written += produced.len() as u64;
+
+        // Compact sliding dictionary while preserving `pos_bits` alignment.
+        if st.out.len() > dict_keep + pos_align {
+            let drop_bytes = (st.out.len() - dict_keep) & !(pos_align - 1);
+            if drop_bytes > 0 {
+                st.out.copy_within(drop_bytes.., 0);
+                st.out.truncate(st.out.len() - drop_bytes);
+            }
+        }
+
+        chunk_idx += 1;
+    }
+
+    Ok(total_written)
+}
+
 impl CodecDecoder for LolzCodec {
     fn info(&self) -> CodecInfo {
         CodecInfo {
@@ -1325,11 +1440,15 @@ impl CodecDecoder for LolzCodec {
             return Ok(0);
         };
 
-        if !hdr.mtt1 || !hdr.bit30_flag || hdr.cm_mode != 0 || hdr.ldmf || hdr.rolz_mode != 0 {
+        if !hdr.bit30_flag || hdr.cm_mode != 0 || hdr.ldmf || hdr.rolz_mode != 0 {
             return Err(FarcError::UnsupportedCodec(format!(
                 "lolz: mode (mtt1={}, bit30={}, cm={}, ldmf={}, rolz={}) not yet supported natively; use --arc-ini",
                 hdr.mtt1, hdr.bit30_flag, hdr.cm_mode, hdr.ldmf, hdr.rolz_mode
             )));
+        }
+
+        if !hdr.mtt1 {
+            return decode_mtt0_stream(&hdr, input, output);
         }
 
         let read_chunk = |inp: &mut dyn Read| -> Result<Option<(Vec<u8>, Vec<u8>)>> {

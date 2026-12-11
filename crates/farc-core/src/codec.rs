@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codecs::{TorCodec, PpmdCodec, MmCodec, RepCodec, 
     DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec,
-    XToolCodec, Xt09Codec,
+    MpzCodec, OggreCodec, PrecompCodec, XToolCodec, Xt09Codec,
 };
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
@@ -217,7 +217,15 @@ impl CodecRegistry {
         let rz = Arc::new(RzCodec);
         registry.register(rz.clone());
         registry.register_alias("rzs", rz.clone());
-        registry.register_alias("rzw", rz);
+        registry.register_alias("rzw", rz.clone());
+        registry.register_alias("rzwb", rz);
+        let precomp = Arc::new(PrecompCodec);
+        registry.register(precomp.clone());
+        registry.register_alias("pref", precomp);
+        let oggre = Arc::new(OggreCodec);
+        registry.register(oggre.clone());
+        registry.register_alias("mpzz", oggre);
+        registry.register(Arc::new(MpzCodec));
         registry.register(Arc::new(Xt09Codec));
         let xtool = Arc::new(XToolCodec);
         registry.register(xtool.clone());

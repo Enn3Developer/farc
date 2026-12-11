@@ -15,7 +15,7 @@ use farc_cls::{
 use farc_core::{
     CRC32_POLY_IEEE, CodecKind, CodecRegistry, Crc32Mode, ExtractOptions, FarcError, MethodChain,
     OpenOptions, OverwriteMode, ProgressEvent, SCHEMA_VERSION, SrepCodec, discover_volumes,
-    extract_archive, open_archive_with_options,
+    apply_installer_patches, extract_archive, open_archive_with_options,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -157,7 +157,31 @@ enum Commands {
         /// Inspect and plan the extraction pipeline without writing files.
         #[arg(long)]
         dry_run: bool,
+
+        /// Maximum number of volumes extracted concurrently. Default: as many as the available
+        /// memory allows (estimated from each volume's largest solid block).
+        #[arg(short = 'j', long = "jobs")]
+        jobs: Option<usize>,
+
+        /// Do not run binary-patch post-processing (patch files and the nested archives they build).
+        #[arg(long = "no-postprocess")]
+        no_postprocess: bool,
     },
+}
+
+/// Memory the extractor may plan for when running volumes concurrently: 60% of the currently
+/// available RAM (Linux `MemAvailable`); unknown platforms get `0`, i.e. one volume at a time.
+fn memory_budget_bytes() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+        .map(|kb| kb * 1024 / 10 * 6)
+        .unwrap_or(0)
 }
 
 fn emit_event(event: &ProgressEvent, json_events: bool) {
@@ -439,6 +463,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             overwrite,
             no_preserve_mtime,
             dry_run,
+            jobs,
+            no_postprocess,
         } => {
             let volumes = expand_volume_list(archives, auto_volumes);
             let worker_threads = threads.unwrap_or_else(|| {
@@ -532,48 +558,130 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut total_dirs_created = 0usize;
             let mut total_bytes_written = 0u64;
             let mut volume_summaries = Vec::with_capacity(volumes.len());
+            let mut patch_files: Vec<PathBuf> = Vec::new();
 
+            // Volumes are independent archives: extract them concurrently, admitting a volume
+            // only while the sum of the running volumes' largest solid blocks fits in the
+            // memory budget (a volume that is too big on its own runs alone).
+            let mut metas = Vec::with_capacity(volumes.len());
             for archive in &volumes {
-                let file = File::open(archive)?;
-                let mut reader = BufReader::with_capacity(256 * 1024, file);
-                let meta = open_archive_with_options(&mut reader, &registry, open_opts)?;
+                let mut reader = BufReader::with_capacity(256 * 1024, File::open(archive)?);
+                metas.push(open_archive_with_options(&mut reader, &registry, open_opts)?);
+            }
+            let estimates: Vec<u64> = metas
+                .iter()
+                .map(|m| m.data_blocks.iter().map(|b| b.total_orig_size).max().unwrap_or(0).max(64 << 20))
+                .collect();
+            let max_jobs = jobs.unwrap_or(volumes.len()).max(1);
+            let budget = if jobs.is_some() { u64::MAX } else { memory_budget_bytes() };
+            let gate = std::sync::Mutex::new((0usize, 0u64)); // (running, reserved bytes)
+            let gate_cv = std::sync::Condvar::new();
+            let json_events = cli.json_events;
+            let results: Vec<farc_core::Result<farc_core::ExtractReport>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = volumes
+                    .iter()
+                    .zip(&metas)
+                    .zip(&estimates)
+                    .map(|((archive, meta), &est)| {
+                        let (gate, gate_cv, registry, extract_opts, cancel) =
+                            (&gate, &gate_cv, &registry, &extract_opts, &cancel_flag);
+                        scope.spawn(move || {
+                            {
+                                let mut g = gate.lock().unwrap();
+                                while g.0 > 0 && (g.0 >= max_jobs || g.1.saturating_add(est) > budget) {
+                                    g = gate_cv.wait(g).unwrap();
+                                }
+                                g.0 += 1;
+                                g.1 = g.1.saturating_add(est);
+                            }
+                            let res = (|| {
+                                if cancel.load(Ordering::SeqCst) {
+                                    return Err(FarcError::Cancelled);
+                                }
+                                let mut reader = BufReader::with_capacity(256 * 1024, File::open(archive)?);
+                                emit_event(
+                                    &ProgressEvent::ArchiveOpened {
+                                        path: archive.display().to_string(),
+                                        archive_size: meta.archive_size,
+                                        block_count: meta.data_blocks.len(),
+                                    },
+                                    json_events,
+                                );
+                                extract_archive(&mut reader, meta, registry, extract_opts, |ev| {
+                                    emit_event(&ev, json_events);
+                                })
+                            })();
+                            if res.is_err() {
+                                // Stop the other volumes promptly; the first real error wins.
+                                cancel.store(true, Ordering::SeqCst);
+                            }
+                            let mut g = gate.lock().unwrap();
+                            g.0 -= 1;
+                            g.1 = g.1.saturating_sub(est);
+                            gate_cv.notify_all();
+                            res
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("volume thread panicked")).collect()
+            });
 
-                emit_event(
-                    &ProgressEvent::ArchiveOpened {
-                        path: archive.display().to_string(),
-                        archive_size: meta.archive_size,
-                        block_count: meta.data_blocks.len(),
-                    },
-                    cli.json_events,
-                );
+            if let Some(err) = results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .find(|e| !matches!(e, FarcError::Cancelled))
+                .or_else(|| results.iter().find_map(|r| r.as_ref().err()))
+            {
+                emit_event(&ProgressEvent::Failed { error: err.to_string() }, cli.json_events);
+                return Err(err.to_string().into());
+            }
+            for (archive, report) in volumes.iter().zip(results.into_iter().map(Result::unwrap)) {
+                patch_files.extend(report.patch_files.iter().cloned());
+                total_files_extracted += report.files_extracted;
+                total_files_skipped += report.files_skipped;
+                total_dirs_created += report.dirs_created;
+                total_bytes_written += report.total_bytes_written;
+                volume_summaries.push(serde_json::json!({
+                    "archive": archive,
+                    "files_extracted": report.files_extracted,
+                    "files_skipped": report.files_skipped,
+                    "dirs_created": report.dirs_created,
+                    "total_bytes_written": report.total_bytes_written,
+                    "elapsed_ms": report.elapsed_ms,
+                }));
+                if !cli.json && !cli.json_events && volumes.len() > 1 {
+                    println!(
+                        "[{}] Extracted {} files ({} skipped, {} dirs, {}) in {} ms",
+                        archive.display(),
+                        report.files_extracted,
+                        report.files_skipped,
+                        report.dirs_created,
+                        format_bytes(report.total_bytes_written),
+                        report.elapsed_ms,
+                    );
+                }
+            }
 
+            if !no_postprocess && !patch_files.is_empty() {
                 let json_events = cli.json_events;
-                match extract_archive(&mut reader, &meta, &registry, &extract_opts, |ev| {
+                let post = apply_installer_patches(&registry, &extract_opts, &patch_files, |ev| {
                     emit_event(&ev, json_events);
-                }) {
-                    Ok(report) => {
-                        total_files_extracted += report.files_extracted;
-                        total_files_skipped += report.files_skipped;
-                        total_dirs_created += report.dirs_created;
-                        total_bytes_written += report.total_bytes_written;
-                        volume_summaries.push(serde_json::json!({
-                            "archive": archive,
-                            "files_extracted": report.files_extracted,
-                            "files_skipped": report.files_skipped,
-                            "dirs_created": report.dirs_created,
-                            "total_bytes_written": report.total_bytes_written,
-                            "elapsed_ms": report.elapsed_ms,
-                        }));
-                        if !cli.json && !cli.json_events && volumes.len() > 1 {
-                            println!(
-                                "[{}] Extracted {} files ({} skipped, {} dirs, {}) in {} ms",
-                                archive.display(),
-                                report.files_extracted,
-                                report.files_skipped,
-                                report.dirs_created,
-                                format_bytes(report.total_bytes_written),
-                                report.elapsed_ms,
-                            );
+                });
+                match post {
+                    Ok(post) => {
+                        if let Some(nested) = &post.nested {
+                            total_files_extracted += nested.files_extracted;
+                            total_files_skipped += nested.files_skipped;
+                            total_dirs_created += nested.dirs_created;
+                            total_bytes_written += nested.total_bytes_written;
+                        }
+                        if !cli.json && !cli.json_events {
+                            for diff in &post.patches_applied {
+                                println!("[post] applied patch {}", diff.display());
+                            }
+                            for diff in &post.patches_skipped {
+                                println!("[post] warning: patch {} left unapplied (its base file was not extracted)", diff.display());
+                            }
                         }
                     }
                     Err(err) => {

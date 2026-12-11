@@ -65,6 +65,21 @@
 
 ---
 
+### v1.4.0 (unreleased) — Installer-level codecs & binary-patch post-processing ✅
+
+- [x] **Full native extraction of the DREDGE FitGirl repack** (4 volumes, 348/348 MD5 + bonus CRC, ~38.5 s).
+- [x] **New pure-Rust, zero-`unsafe` codecs**:
+  - `oggre` / `mpzz` (ProFrager OGGRE lossless Ogg Vorbis recompression), bit-exact and faster than the original.
+  - `mpz` (MpzSlimmer lossless MP3 recompression, also inside `4x4`), hand-written decoder, ~1.8× the original.
+  - `precomp` / `pref` (precomp 0.4.8 PCF: deflate via preflate, JPG via packJPG or brunsli, parallel stream restore).
+  - packJPG rewrite (~1.8× the C++ original), brunsli, brotli, bzip2, raw/zlib/gzip inflate.
+  - LZ4 / LZ4HC / LZ4F compressors bit-exact per upstream version class (1.8.2–1.10.0) for XTool `lz4` restore.
+- [x] **LOLZ `mtt0`** single-thread streams and **`rzw`/`rzwb` length-framed blocks**.
+- [x] **Binary-patch post-processing** (`apply_installer_patches`, `--no-postprocess`): HDiffPatch (`HDIFF13`, `HDIFFSF20`, all compressors), VCDIFF/xdelta3 (LZMA, DJW, FGK secondary), BSDIFF40/BSDIFF43; patches found by signature, bases by metadata/checksum, Ogg→FSB5 base derivation, recursive FreeArc results. No installer parsing.
+- [x] **Parallel multi-volume extraction** (`-j/--jobs`) under a RAM budget; `--filter` patterns without `/` match the basename.
+
+---
+
 ## Upcoming Roadmap (`v1.4.0`+)
 
 ### CLI & Container Features

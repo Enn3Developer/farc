@@ -116,9 +116,19 @@ fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
     let has_lz4 = m.contains("lz4");
 
     match codec_id {
+        5 => {
+            if has_zlib {
+                RestorerFamily::Zlib
+            } else {
+                RestorerFamily::Unsupported(codec_id)
+            }
+        }
         6 => {
             if has_zlib {
                 RestorerFamily::Zlib
+            } else if has_lz4 {
+                // XTool 0.4/0.5 (without PrecompINIEx) assigns ZLib=5, LZ4=6, LZO=7, ZSTD=8.
+                RestorerFamily::Lz4
             } else {
                 RestorerFamily::Unsupported(codec_id)
             }
@@ -398,6 +408,7 @@ fn restore_stream(
     input: &[u8],
     ext: Option<&[u8]>,
     sh: StreamHeader,
+    legacy_v05: bool,
 ) -> Result<Vec<u8>> {
     let old_size = sh.old_size as usize;
     match family {
@@ -423,7 +434,7 @@ fn restore_stream(
                 other => Err(FarcError::UnsupportedCodec(format!("xtool:zlib_sub_{other}"))),
             }
         }
-        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option),
+        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, legacy_v05),
         RestorerFamily::Zstd => restore_zstd(input, old_size, sh.option),
         RestorerFamily::Unsupported(id) => Err(FarcError::UnsupportedCodec(format!(
             "xtool:codec_id_{id}"
@@ -457,33 +468,65 @@ fn decode_xtool_patch(patch: &[u8], base: &[u8], expected_size: usize) -> Result
     Ok(out)
 }
 
+/// liblz4 release XTool's `liblz4.dll` was built from, learned from the first stream whose
+/// recompression matches exactly (Dredge ships 1.8.3). Index into [`Lz4Version::ALL`].
+static LZ4_VERSION_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 /// Pure-Rust port of `PrecompLZ4.pas::LZ4Restore` (`lz4`, `lz4hc`, `lz4f` + optional patch).
-fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32) -> Result<Vec<u8>> {
-    let sub = get_bits(option, 0, 3);
-    let recompressed = match sub {
-        0 => {
-            // LZ4_CODEC: acceleration = bits[7..14], block_kb = bits[15..28]
-            let accel = get_bits(option, 7, 7).max(1);
-            let block_kb = get_bits(option, 15, 13).max(0) as usize;
-            super::lz4_ref::compress_fast(input, accel, block_kb)
-        }
-        1 => {
-            // LZ4HC_CODEC: level = bits[3..7], block_kb = bits[15..28]
-            let level = get_bits(option, 3, 4);
-            let block_kb = get_bits(option, 15, 13).max(0) as usize;
-            super::lz4_ref::compress_hc(input, level, block_kb)
-        }
-        2 => {
-            // LZ4F_CODEC: level = bits[3..7], blockMode = bit 14, blockSizeID = bits[15..28] + 4
-            let level = get_bits(option, 3, 4);
-            let block_mode = get_bits(option, 14, 1).max(0) as u32;
-            let block_size_id = (get_bits(option, 15, 13).max(0) as u32).saturating_add(4);
-            super::lz4_ref::compress_frame(input, level, block_size_id, block_mode)
-        }
-        other => {
-            return Err(FarcError::UnsupportedCodec(format!("xtool:lz4_sub_{other}")));
-        }
+///
+/// The output must equal what the repacker's liblz4 produced, and liblz4's output changes
+/// between releases, so unpatched streams try the last matching release first and then the
+/// others until the size matches (the archive CRC validates the result). Patched streams
+/// carry no size check and use the learned release.
+fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, legacy_v05: bool) -> Result<Vec<u8>> {
+    use super::lz4::{self, Version as Lz4Version};
+    use std::sync::atomic::Ordering;
+    let sub = if legacy_v05 { get_bits(option, 0, 5) } else { get_bits(option, 0, 3) };
+    let compress = |version: Lz4Version| -> Result<Vec<u8>> {
+        Ok(match sub {
+            0 => {
+                // LZ4_CODEC: acceleration = bits[7..14], block_kb = bits[15..28]
+                let (accel, block_kb) = if legacy_v05 {
+                    (1, 0)
+                } else {
+                    (get_bits(option, 7, 7).max(1), get_bits(option, 15, 13).max(0) as usize)
+                };
+                lz4::compress_fast(input, accel, block_kb, version)
+            }
+            1 => {
+                // LZ4HC_CODEC: level = bits[3..7], block_kb = bits[15..28]
+                let (level, block_kb) = if legacy_v05 {
+                    (get_bits(option, 5, 7), 0)
+                } else {
+                    (get_bits(option, 3, 4), get_bits(option, 15, 13).max(0) as usize)
+                };
+                lz4::compress_hc(input, level, block_kb, version)
+            }
+            2 => {
+                // LZ4F_CODEC: level = bits[3..7], blockMode = bit 14, blockSizeID = bits[15..28] + 4
+                let level = get_bits(option, 3, 4);
+                let block_mode = get_bits(option, 14, 1).max(0) as u32;
+                let block_size_id = (get_bits(option, 15, 13).max(0) as u32).saturating_add(4);
+                lz4::compress_frame(input, level, block_size_id, block_mode, version).unwrap_or_default()
+            }
+            other => return Err(FarcError::UnsupportedCodec(format!("xtool:lz4_sub_{other}"))),
+        })
     };
+    let hint = LZ4_VERSION_HINT.load(Ordering::Relaxed).min(Lz4Version::ALL.len() - 1);
+    let mut recompressed = compress(Lz4Version::ALL[hint])?;
+    if get_bits(option, 31, 1) == 0 && recompressed.len() != old_size {
+        for (i, &v) in Lz4Version::ALL.iter().enumerate() {
+            if i == hint {
+                continue;
+            }
+            let cand = compress(v)?;
+            if cand.len() == old_size {
+                LZ4_VERSION_HINT.store(i, Ordering::Relaxed);
+                recompressed = cand;
+                break;
+            }
+        }
+    }
 
     if get_bits(option, 31, 1) == 1 {
         let patch = ext.ok_or_else(|| FarcError::CorruptedBlock {
@@ -507,7 +550,7 @@ fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32) -
 
 /// Split a stream's block slice into (main, ext) and resolve nested XTool chunks, then restore it.
 /// Pure function of its inputs, so streams can be restored on any thread.
-fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader) -> Result<Vec<u8>> {
+fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool) -> Result<Vec<u8>> {
     let raw_new_size = slice.len();
     let (mut main_bytes, mut ext_bytes): (&[u8], Option<&[u8]>) =
         if (sh.kind & EXTENDED_STREAM) != 0 {
@@ -526,7 +569,7 @@ fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader) -> Result<Vec<u8>
 
     let mut nested_out = Vec::new();
     if (sh.kind & NESTED_STREAM) != 0 {
-        let mut nested = XToolState::new(method.to_string(), -2);
+        let mut nested = XToolState::new(method.to_string(), -2, legacy_v05);
         nested.dec_chunk(&mut Cursor::new(main_bytes), &mut nested_out, 1)?;
         let n_main = u32::from_le_bytes(nested_out[0..4].try_into().unwrap()) as usize;
         main_bytes = &nested_out[4..4 + n_main];
@@ -539,12 +582,13 @@ fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader) -> Result<Vec<u8>
     }
 
     let family = resolve_codec_family(sh.codec, method);
-    restore_stream(family, main_bytes, ext_bytes, sh)
+    restore_stream(family, main_bytes, ext_bytes, sh, legacy_v05)
 }
 
 struct XToolState {
     method: String,
     store_dd: i32,
+    legacy_v05: bool,
     dd_entries: Vec<(i32, i32)>,
     dd_index1: i32,
     dd_index2: usize,
@@ -552,10 +596,11 @@ struct XToolState {
 }
 
 impl XToolState {
-    fn new(method: String, store_dd: i32) -> Self {
+    fn new(method: String, store_dd: i32, legacy_v05: bool) -> Self {
         Self {
             method,
             store_dd,
+            legacy_v05,
             dd_entries: Vec::new(),
             dd_index1: -1,
             dd_index2: 0,
@@ -618,7 +663,11 @@ impl XToolState {
         let mut written = 0u64;
         let mut stream_count = read_i32_le(input)?;
         while stream_count >= 0 {
-            let block_size = read_i64_le(input)? as usize;
+            let block_size = if !self.legacy_v05 || stream_count > 0 {
+                read_i64_le(input)? as usize
+            } else {
+                0
+            };
             if stream_count > 0 {
                 let sc = stream_count as usize;
                 let mut headers = Vec::with_capacity(sc);
@@ -645,7 +694,7 @@ impl XToolState {
                             "xtool duplicated stream inside nested chunk (depth {depth})"
                         )));
                     }
-                    let restored = restore_entry(&self.method, slice, sh)?;
+                    let restored = restore_entry(&self.method, slice, sh, self.legacy_v05)?;
                     output.write_all(&restored)?;
                     written += restored.len() as u64;
                 }
@@ -663,21 +712,43 @@ impl XToolState {
     /// Parallel top-level decoder: chunks are read ahead while a worker pool restores their
     /// streams (across chunk boundaries); the calling thread writes everything back in order.
     fn dec_top(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<u64> {
-        if self.store_dd > -2 {
+        if self.legacy_v05 {
+            if self.store_dd != 0 {
+                let mut lguid = [0u8; 16];
+                input.read_exact(&mut lguid)?;
+                let dd_count = read_u32_le(input)? as usize;
+                if dd_count > 32_000_000 {
+                    return Err(FarcError::CorruptedBlock {
+                        offset: 0,
+                        reason: format!("unreasonable XTool v0.5 dedup table count: {dd_count}"),
+                    });
+                }
+                self.dd_entries.reserve(dd_count.min(65_536));
+                for _ in 0..dd_count {
+                    let idx = read_i32_le(input)?;
+                    let cnt = read_i32_le(input)?;
+                    self.dd_entries.push((idx, cnt));
+                }
+                self.dd_index1 = -1;
+                self.dd_index2 = 0;
+            }
+        } else if self.store_dd > -2 {
             self.read_dd_table(input)?;
         }
 
-        // If `store_dd > 0`, the remainder of the stream is SREP-compressed.
+        // If `!legacy_v05 && store_dd > 0`, the remainder of the stream is SREP-compressed.
         let mut srep_buf = Vec::new();
         let mut srep_cursor;
-        let reader: &mut dyn Read = if self.store_dd > 0 {
+        let reader: &mut dyn Read = if !self.legacy_v05 && self.store_dd > 0 {
             SrepCodec::new().decode(input, &mut srep_buf, &[], None)?;
             srep_cursor = Cursor::new(srep_buf.as_slice());
             &mut srep_cursor
         } else {
             input
         };
-        Self::load_resources(reader)?;
+        if !self.legacy_v05 {
+            Self::load_resources(reader)?;
+        }
 
         let workers = std::env::var("FARC_XTOOL_THREADS")
             .ok()
@@ -689,7 +760,10 @@ impl XToolState {
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| queue.run_worker(&method));
+                let legacy_v05 = self.legacy_v05;
+                let q = &queue;
+                let m = &method;
+                scope.spawn(move || q.run_worker(m, legacy_v05));
             }
             let res = self.pump_chunks(reader, output, &queue);
             queue.shutdown();
@@ -712,7 +786,7 @@ impl XToolState {
 
         let mut stream_count = read_i32_le(reader)?;
         while stream_count >= 0 {
-            let chunk = Arc::new(Chunk::read(reader, stream_count as usize)?);
+            let chunk = Arc::new(Chunk::read(reader, stream_count as usize, self.legacy_v05)?);
             for (idx, entry) in chunk.entries.iter().enumerate() {
                 if (entry.header.kind & DUPLICATED_STREAM) == 0 {
                     queue.push(Job { chunk: Arc::clone(&chunk), idx });
@@ -721,7 +795,9 @@ impl XToolState {
             inflight += chunk.buffered_bytes();
             pending.push_back(chunk);
 
-            Self::load_resources(reader)?;
+            if !self.legacy_v05 {
+                Self::load_resources(reader)?;
+            }
             stream_count = read_i32_le(reader)?;
 
             while inflight > MAX_INFLIGHT_BYTES
@@ -804,8 +880,12 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn read(reader: &mut dyn Read, stream_count: usize) -> Result<Self> {
-        let block_size = read_i64_le(reader)? as usize;
+    fn read(reader: &mut dyn Read, stream_count: usize, legacy_v05: bool) -> Result<Self> {
+        let block_size = if !legacy_v05 || stream_count > 0 {
+            read_i64_le(reader)? as usize
+        } else {
+            0
+        };
         let mut headers = Vec::with_capacity(stream_count);
         let mut block = Vec::new();
         if stream_count > 0 {
@@ -890,7 +970,7 @@ impl JobQueue {
         self.available.notify_all();
     }
 
-    fn run_worker(&self, method: &str) {
+    fn run_worker(&self, method: &str, legacy_v05: bool) {
         loop {
             let job = {
                 let mut st = self.state.lock().unwrap();
@@ -906,7 +986,7 @@ impl JobQueue {
             };
             let entry = &job.chunk.entries[job.idx];
             let slice = &job.chunk.block[entry.range.clone()];
-            let res = restore_entry(method, slice, entry.header);
+            let res = restore_entry(method, slice, entry.header, legacy_v05);
             job.chunk.store_result(job.idx, res);
         }
     }
@@ -929,17 +1009,30 @@ pub fn decode_xtool_stream(input: &mut dyn Read, output: &mut dyn Write) -> Resu
         });
     }
 
-    let _depth = read_i32_le(input)?;
+    // XTool 0.4/0.5 (`xt2*`) writes a 16-byte `DupGUID` immediately after `"XTL0"`
+    // before `depth: i32`, uses a 1-byte `StoreDD` boolean (no outer `compressed` byte),
+    // omits per-chunk resource tables, and omits `block_size` when `stream_count == 0`.
+    let first_i32 = read_i32_le(input)?;
+    let (legacy_v05, _depth) = if (0..=64).contains(&first_i32) {
+        (false, first_i32)
+    } else {
+        let mut guid_rest = [0u8; 12];
+        input.read_exact(&mut guid_rest)?;
+        (true, read_i32_le(input)?)
+    };
     let method_len = read_u8(input)? as usize;
     let mut method_bytes = vec![0u8; method_len];
     input.read_exact(&mut method_bytes)?;
     let method = String::from_utf8_lossy(&method_bytes).into_owned();
 
     XToolState::load_resources(input)?;
-    let store_dd = read_i32_le(input)?;
-    let compressed = read_u8(input)?;
+    let (store_dd, compressed) = if legacy_v05 {
+        (read_u8(input)? as i32, 0u8)
+    } else {
+        (read_i32_le(input)?, read_u8(input)?)
+    };
 
-    let mut state = XToolState::new(method, store_dd);
+    let mut state = XToolState::new(method, store_dd, legacy_v05);
     match compressed {
         0 => state.dec_top(input, output),
         1 => {
@@ -980,7 +1073,7 @@ impl CodecDecoder for XToolCodec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1101,7 +1194,7 @@ mod tests {
     }
 
     /// Raw deflate with explicit zlib parameters (test helper).
-    fn deflate_raw(data: &[u8], level: i32, mem_level: i32) -> Vec<u8> {
+    pub(crate) fn deflate_raw(data: &[u8], level: i32, mem_level: i32) -> Vec<u8> {
         deflate_raw_strategy(data, level, mem_level, libz_sys::Z_DEFAULT_STRATEGY)
     }
 
@@ -1354,20 +1447,20 @@ mod tests {
 
         // LZ4_CODEC (sub=0, accel=1, block_kb=0)
         let opt_fast: i32 = 0 | (1 << 7);
-        let expected_fast = super::super::lz4_ref::compress_fast(&payload, 1, 0);
-        let got_fast = restore_lz4(&payload, None, expected_fast.len(), opt_fast).unwrap();
+        let expected_fast = super::super::lz4::compress_fast(&payload, 1, 0, super::super::lz4::Version::V1_8_3);
+        let got_fast = restore_lz4(&payload, None, expected_fast.len(), opt_fast, false).unwrap();
         assert_eq!(got_fast, expected_fast);
 
         // LZ4HC_CODEC (sub=1, level=6, block_kb=0)
         let opt_hc: i32 = 1 | (6 << 3);
-        let expected_hc = super::super::lz4_ref::compress_hc(&payload, 6, 0);
-        let got_hc = restore_lz4(&payload, None, expected_hc.len(), opt_hc).unwrap();
+        let expected_hc = super::super::lz4::compress_hc(&payload, 6, 0, super::super::lz4::Version::V1_8_3);
+        let got_hc = restore_lz4(&payload, None, expected_hc.len(), opt_hc, false).unwrap();
         assert_eq!(got_hc, expected_hc);
 
         // LZ4F_CODEC (sub=2, level=4, block_mode=1, block_size_id=4 => raw 0)
         let opt_frame: i32 = 2 | (4 << 3) | (1 << 14);
-        let expected_frame = super::super::lz4_ref::compress_frame(&payload, 4, 4, 1);
-        let got_frame = restore_lz4(&payload, None, expected_frame.len(), opt_frame).unwrap();
+        let expected_frame = super::super::lz4::compress_frame(&payload, 4, 4, 1, super::super::lz4::Version::V1_8_3).unwrap();
+        let got_frame = restore_lz4(&payload, None, expected_frame.len(), opt_frame, false).unwrap();
         assert_eq!(got_frame, expected_frame);
 
         // Patched stream (bit 31 = 1) using Zstd dictionary patch against recompressed base
@@ -1376,7 +1469,7 @@ mod tests {
         let mut comp = zstd::bulk::Compressor::with_dictionary(1, &expected_fast).unwrap();
         let patch = comp.compress(&target).unwrap();
         let opt_patched: i32 = opt_fast | (1i32 << 31);
-        let got_patched = restore_lz4(&payload, Some(&patch), target.len(), opt_patched).unwrap();
+        let got_patched = restore_lz4(&payload, Some(&patch), target.len(), opt_patched, false).unwrap();
         assert_eq!(got_patched, target);
     }
 

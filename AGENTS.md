@@ -40,6 +40,25 @@ Binary: `farc` (`crates/farc-cli`).
 - `--overwrite <MODE>` — Policy for existing files: `always` (default), `skip`, `newer`, or `error`.
 - `--no-preserve-mtime` — Do not restore archive modification timestamps (`mtime` is preserved by default).
 - `--dry-run` — Validate container(s) and plan extraction without writing files.
+- `--no-postprocess` — Skip binary-patch post-processing (see below).
+
+### Binary-patch post-processing
+
+Some repacks ship a binary diff next to the data it applies to. While writing files, the
+pipeline recognises patches by **signature only** (HDiffPatch `HDIFF13&`, raw or
+zlib/lzma/lzma2/7zXZ/zstd-compressed; VCDIFF/xdelta3, including LZMA secondary compression)
+and lists them in `ExtractReport::patch_files` at no extra I/O cost. After the last volume the
+CLI calls `apply_installer_patches`, which:
+
+1. picks the patch base among the extracted files by the exact base size stored in the patch
+   (metadata only), or — for VCDIFF, which stores no source size — by verifying the
+   per-window Adler-32; ties without a checksum are an error, never a guess;
+2. tries known lossless base derivations only if no file matches (currently Ogg Vorbis chain
+   → FSB5 bank, as built by FitGirl installers);
+3. unpacks a patch result that is a FreeArc archive (CRC-verified, recursively), otherwise
+   replaces the base with it, and deletes the consumed intermediates.
+
+No installer executable or script is parsed. Without patches in the output nothing runs.
 
 ---
 
@@ -224,6 +243,7 @@ where
 ```
 
 > **Launcher integration notes**:
+> - **Post-processing**: collect `ExtractReport::patch_files` from every volume and call `farc_core::apply_installer_patches(&registry, &opts, &patch_files, on_event)` once after the last one — a patch and its base may live in different volumes, so it cannot run mid-download.
 > - **RAM lifetime on slow links**: large `magic2+srep+xt3azp` solid blocks hold ~11–12 GiB RSS (or less with `SrepCodec::with_ram_limit_mb(Some(1024))` + `FARC_LOLZ_THREADS=4`) for the entire duration of the solid block download. Consider gating stream-unpacking behind a RAM/bandwidth heuristic or user toggle.
 > - **Pause / resume**: decompression cannot resume mid-way through a solid block if prior compressed bytes were discarded; either restart from the interrupted solid block's `offset` or keep the current block on disk until `ProgressEvent::Completed` (with `verify_crc: true`).
 
