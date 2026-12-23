@@ -209,3 +209,68 @@ fn lolz_rz_xtool_xt09_survive_random_and_magic_prefixed_inputs() {
         }
     }
 }
+
+#[test]
+fn bzip3_and_doodle_survive_corrupt_streams() {
+    let mut rng = Rng::new(0xFA8C_0005_B23D_00D1);
+    let reg = CodecRegistry::with_builtins();
+    let decode = |name: &str, data: &[u8]| {
+        let mut out = CappedWriter::new(1 << 20);
+        let _ = reg.get(name).unwrap().decode(&mut Cursor::new(data), &mut out, &[], None);
+    };
+    for _ in 0..200 {
+        let len = (rng.next_u64() % 256) as usize;
+        let data = rng.vec(len);
+        decode("doodle9k", &data);
+        decode("doodle9m", &data);
+        decode("bz3", &data);
+        // 1 MiB blocks, one of which is filled with noise.
+        let mut bz3 = b"BZ3v1\0\0\x10\0".to_vec();
+        bz3.extend_from_slice(&(len as u32).to_le_bytes());
+        bz3.extend_from_slice(&((rng.next_u64() % 0x10_0000) as u32).to_le_bytes());
+        bz3.extend_from_slice(&data);
+        decode("bz3", &bz3);
+    }
+}
+
+/// The Oodle encoder sees whatever an archive contains.
+#[test]
+fn doodle_encodes_any_data() {
+    let mut rng = Rng::new(0xFA8C_0006_0D1E_0D1E);
+    let reg = CodecRegistry::with_builtins();
+    for round in 0..160 {
+        // Noise with a limited alphabet, mixed with repeats from random distances.
+        let max = [600, 5_000, 70_000, 300_000][round % 4];
+        let len = 1 + (rng.next_u64() % max) as usize;
+        let alphabet = [1, 2, 5, 60, 256][round % 5];
+        let mut data = Vec::new();
+        while data.len() < len {
+            let n = 1 + (rng.next_u64() % [4, 40, 900, 70_000][(rng.next_u64() % 4) as usize]) as usize;
+            if data.is_empty() || rng.next_u64() % 3 == 0 {
+                data.extend((0..n).map(|_| (rng.next_u64() % alphabet) as u8));
+            } else {
+                let start = (rng.next_u64() % data.len() as u64) as usize;
+                let end = data.len().min(start + n);
+                data.extend_from_within(start..end);
+            }
+        }
+        data.truncate(len);
+        for (name, level) in
+            [("doodle9k", 1u8), ("doodle9k", 3), ("doodle9k", 4), ("doodle9k", 5), ("doodle9m", 6)]
+        {
+            let mut stream = 1i32.to_le_bytes().to_vec();
+            stream.push(level);
+            stream.extend_from_slice(&(len as i32).to_le_bytes());
+            stream.extend_from_slice(&(len as i64).to_le_bytes());
+            stream.extend_from_slice(&data);
+            stream.extend_from_slice(&[0; 8]);
+            stream.extend_from_slice(&(-1i32).to_le_bytes());
+            let mut out = Vec::new();
+            reg.get(name)
+                .unwrap()
+                .decode(&mut Cursor::new(&stream), &mut out, &[], None)
+                .unwrap_or_else(|e| panic!("{name} level {level}, {len} bytes: {e}"));
+            assert!(!out.is_empty() && out.len() <= len + len / 1000 + 16);
+        }
+    }
+}

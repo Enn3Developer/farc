@@ -5,10 +5,11 @@ use std::sync::{Arc, RwLock};
 use lzma_rs::decompress::{Options, UnpackedSize};
 use serde::{Deserialize, Serialize};
 
-use crate::codecs::{TorCodec, PpmdCodec, MmCodec, RepCodec, 
-    DeltaCodec, DisPackCodec, ExeCodec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec,
-    MpzCodec, OggreCodec, PrecompCodec, XToolCodec, Xt09Codec,
+use crate::codecs::{Atrac9Codec, Bzip3Codec, TorCodec, PpmdCodec, MmCodec, RepCodec,
+    DeltaCodec, DisPackCodec, ExeCodec, Fmp4Codec, FourByFourCodec, LolzCodec, RzCodec, SrepCodec,
+    MpzCodec, MscCodec, OggreCodec, PrecompCodec, XToolCodec, Xt09Codec,
 };
+use crate::codecs::oodle::{DOODLE_NAMES, DoodleCodec};
 use crate::error::{FarcError, Result};
 use crate::method::MethodChain;
 
@@ -214,6 +215,9 @@ impl CodecRegistry {
         let tor = Arc::new(TorCodec);
         registry.register(tor.clone());
         registry.register_alias("tornado", tor);
+        let bz3 = Arc::new(Bzip3Codec);
+        registry.register(bz3.clone());
+        registry.register_alias("bz3s", bz3);
         let rz = Arc::new(RzCodec);
         registry.register(rz.clone());
         registry.register_alias("rzs", rz.clone());
@@ -226,7 +230,16 @@ impl CodecRegistry {
         registry.register(oggre.clone());
         registry.register_alias("mpzz", oggre);
         registry.register(Arc::new(MpzCodec));
+        registry.register(Arc::new(MscCodec));
+        registry.register(Arc::new(Fmp4Codec));
+        registry.register(Arc::new(Atrac9Codec));
         registry.register(Arc::new(Xt09Codec));
+        for (compressor, names) in DOODLE_NAMES {
+            let codec = Arc::new(DoodleCodec::new(compressor));
+            for name in names {
+                registry.register_alias(name, codec.clone());
+            }
+        }
         let xtool = Arc::new(XToolCodec);
         registry.register(xtool.clone());
         for alias in [

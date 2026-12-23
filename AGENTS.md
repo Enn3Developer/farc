@@ -307,7 +307,13 @@ crates/
 │   │       ├── lolz/        # LOLZ v22c4b (rANS, Core LZ, DXT1/3/5, 2D image, mtt1)
 │   │       ├── preflate/    # Pure-Rust preflate reencoder (flat SIMD head8/suf8/prev16)
 │   │       ├── reflate.rs   # Pure-Rust Shelwien hif2raw
-│   │       ├── xtool.rs     # XTool XTL0 container + zlib/preflate/zstd workers
+│   │       ├── xtool.rs     # XTool XTL0 container + zlib/preflate/zstd/lz4/oodle/aes workers
+│   │       ├── oodle/       # Oodle Mermaid/Kraken encoder, bit-exact with oo2core_7 (doodle*, xtool)
+│   │       ├── bzip3.rs     # bzip3 (bz3, bz3s)
+│   │       ├── atrac9/      # ATRAC9 superframe writer (atrac9)
+│   │       ├── fmp4/        # H.264 CABAC recompression in MP4 files (fmp4)
+│   │       ├── msc.rs       # MSC multimedia container with TAK audio (msc)
+│   │       ├── tak.rs       # TAK lossless audio decoder (inside msc)
 │   │       ├── xt09.rs      # XTool 0.9 precomp container
 │   │       ├── rz.rs        # Razor (2-way rANS, FSM, 14-bit CDFs)
 │   │       ├── srep.rs      # SREP v1/v2/v3/v4 + RAM spillover

@@ -7,10 +7,12 @@
 //! - Full 1-way 32-bit rANS engine (14-bit binary, 15-bit 8-way & 16-way adaptive CDFs, 2-model linear `pmulhuw` CDF mixer, raw uniform bits).
 //! - Full sub-block header decoder (`block_type`, `orig_size`, `comp_size`, `stride`) verified bit-exact across 10,546 sub-blocks (512 MiB) of FitGirl's `fg-01.bin`.
 //! - Full Core LZ + 2-nibble Literal Mixer decoder (`block_type` in `{0, 12, 13, 14, 15, 63}`, all `match_type 0..=15`, 22-slot `rep[]` cache, `decode_len`, `decode_dist_short`/`long`), verified bit-exact on real `fg-01.bin` sub-blocks.
-//! - Media filters (`media_mode 0..=8`: DXT1/3/5 & 1/2/3/4-byte 2D image predictors) and optional `cm`/`ldmf`/`rolz` modes return `FarcError::UnsupportedCodec` cleanly so `--arc-ini` can still handle them while native media filters are being added.
+//! - Long-distance matches (`ldmf`) in `mtt0` streams.
+//! - Media filters (`media_mode 0..=8`: DXT1/3/5 & 1/2/3/4-byte 2D image predictors) and optional `cm`/`rolz` modes return `FarcError::UnsupportedCodec` cleanly so `--arc-ini` can still handle them while native media filters are being added.
 
 mod dxt;
 mod img2d;
+mod ldmf;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -21,6 +23,7 @@ use crate::error::{FarcError, Result};
 
 use self::dxt::DxtModels;
 use self::img2d::Img2dModels;
+use self::ldmf::Ldmf;
 
 /// Native LOLZ (`lolz` / `magic2` / `magic2l`) decoder.
 pub struct LolzCodec;
@@ -970,6 +973,7 @@ impl CoreModels {
         out: &mut Vec<u8>,
         rep: &mut [u32; 22],
         lz_state: &mut usize,
+        mut ldmf: Option<(&mut Ldmf<'_>, u64)>,
     ) -> Result<()> {
         let btype = (sub.block_type as usize).min(36);
         let pos_mask = POS_MASK_TBL[btype] as usize;
@@ -980,8 +984,28 @@ impl CoreModels {
 
         let mut rc = Rans::new(comp)?;
         let mut prev_byte = out.last().copied().unwrap_or(0) as usize;
+        let mut next_event = ldmf.as_ref().map_or(u64::MAX, |(ldmf, _)| ldmf.next_event());
 
         while out.len() < blk_end {
+            if let Some((ldmf, base)) = &mut ldmf
+                && *base + out.len() as u64 >= next_event
+            {
+                ldmf.collect(out, *base)?;
+                let data = ldmf.take(*base + out.len() as u64)?;
+                next_event = ldmf.next_event();
+                if let Some(data) = data {
+                    if data.len() > blk_end - out.len() {
+                        return Err(FarcError::CorruptedBlock {
+                            offset: *base + out.len() as u64,
+                            reason: "LOLZ ldmf: match crosses the end of a sub-block".to_string(),
+                        });
+                    }
+                    out.extend_from_slice(&data);
+                    prev_byte = data[data.len() - 1] as usize;
+                    *lz_state = ldmf::LZ_STATE;
+                    continue;
+                }
+            }
             let cur_pos = out.len();
             let pctx = pos_ctx_for(btype, cur_pos - blk_start);
             let media_mode = media_mode_for(pctx);
@@ -1286,7 +1310,7 @@ pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> R
         if sub.block_type == 0x3f {
             out.extend_from_slice(comp);
         } else {
-            core.decode_subblock(hdr, sub, comp, &mut out, &mut rep, &mut lz_state)
+            core.decode_subblock(hdr, sub, comp, &mut out, &mut rep, &mut lz_state, None)
                 .map_err(|e| {
                     FarcError::CorruptedBlock {
                         offset: out.len() as u64,
@@ -1308,6 +1332,7 @@ pub fn decode_mtt1_chunk(hdr: &LolzHeader, rc_data: &[u8], raw_data: &[u8]) -> R
 ///
 /// Wire format after the 9-byte `LolzHeader`:
 /// - For each thread `t` in `0..hdr.threads`:
+///   - with `hdr.ldmf`: `len: u32` and that many bytes, see [`ldmf`]
 ///   - `buf_units: u16` (`raw_buf_cap = (buf_units as usize) << 16`)
 ///   - `rc_len: u32`
 ///   - `rc_data: [u8; rc_len]` (persistent sub-block header RC stream for thread `t`)
@@ -1324,7 +1349,18 @@ fn decode_mtt0_stream(
 ) -> Result<u64> {
     let n_threads = (hdr.threads as usize).max(1);
     let mut rc_bufs: Vec<Vec<u8>> = Vec::with_capacity(n_threads);
+    let mut ldmf_bufs: Vec<Vec<u8>> = Vec::new();
     for _ in 0..n_threads {
+        if hdr.ldmf {
+            let mut len = [0u8; 4];
+            input.read_exact(&mut len)?;
+            let len = u64::from(u32::from_le_bytes(len));
+            let mut data = Vec::new();
+            if input.take(len).read_to_end(&mut data)? as u64 != len {
+                return Err(FarcError::UnexpectedEof("LOLZ ldmf stream"));
+            }
+            ldmf_bufs.push(data);
+        }
         let mut h6 = [0u8; 6];
         input.read_exact(&mut h6)?;
         let _buf_units = u16::from_le_bytes([h6[0], h6[1]]) as usize;
@@ -1341,13 +1377,20 @@ fn decode_mtt0_stream(
         rep: [u32; 22],
         lz_state: usize,
         out: Vec<u8>,
+        /// Bytes that are no longer in `out`.
+        dropped: u64,
+        ldmf: Option<Ldmf<'a>>,
         blk_idx: usize,
     }
 
     let dict_keep = ((hdr.dict_blocks as usize) * (16 * 1024 * 1024)).max(hdr.chunk_size as usize);
     let pos_align = 1usize << (hdr.pos_bits as usize).min(12);
     let mut states: Vec<ThreadState<'_>> = Vec::with_capacity(n_threads);
-    for rc_data in &rc_bufs {
+    for (t, rc_data) in rc_bufs.iter().enumerate() {
+        let ldmf = ldmf_bufs
+            .get(t)
+            .map(|data| Ldmf::new(data, u64::from(hdr.dict_blocks) << 24))
+            .transpose()?;
         states.push(ThreadState {
             hdr_rc: Rans::new(rc_data)?,
             hdr_model: SubBlockHeaderModel::new(),
@@ -1355,6 +1398,8 @@ fn decode_mtt0_stream(
             rep: [0u32; 22],
             lz_state: 0,
             out: Vec::new(),
+            dropped: 0,
+            ldmf,
             blk_idx: 0,
         });
     }
@@ -1388,7 +1433,15 @@ fn decode_mtt0_stream(
                 st.out.extend_from_slice(comp);
             } else {
                 st.core
-                    .decode_subblock(hdr, sub, comp, &mut st.out, &mut st.rep, &mut st.lz_state)
+                    .decode_subblock(
+                        hdr,
+                        sub,
+                        comp,
+                        &mut st.out,
+                        &mut st.rep,
+                        &mut st.lz_state,
+                        st.ldmf.as_mut().map(|ldmf| (ldmf, st.dropped)),
+                    )
                     .map_err(|e| FarcError::CorruptedBlock {
                         offset: total_written + (st.out.len() - start_out) as u64,
                         reason: format!(
@@ -1405,11 +1458,15 @@ fn decode_mtt0_stream(
         total_written += produced.len() as u64;
 
         // Compact sliding dictionary while preserving `pos_bits` alignment.
+        if let Some(ldmf) = &mut st.ldmf {
+            ldmf.collect(&st.out, st.dropped)?;
+        }
         if st.out.len() > dict_keep + pos_align {
             let drop_bytes = (st.out.len() - dict_keep) & !(pos_align - 1);
             if drop_bytes > 0 {
                 st.out.copy_within(drop_bytes.., 0);
                 st.out.truncate(st.out.len() - drop_bytes);
+                st.dropped += drop_bytes as u64;
             }
         }
 
@@ -1440,7 +1497,7 @@ impl CodecDecoder for LolzCodec {
             return Ok(0);
         };
 
-        if !hdr.bit30_flag || hdr.cm_mode != 0 || hdr.ldmf || hdr.rolz_mode != 0 {
+        if !hdr.bit30_flag || hdr.cm_mode != 0 || hdr.ldmf && hdr.mtt1 || hdr.rolz_mode != 0 {
             return Err(FarcError::UnsupportedCodec(format!(
                 "lolz: mode (mtt1={}, bit30={}, cm={}, ldmf={}, rolz={}) not yet supported natively; use --arc-ini",
                 hdr.mtt1, hdr.bit30_flag, hdr.cm_mode, hdr.ldmf, hdr.rolz_mode
@@ -1682,7 +1739,7 @@ mod tests {
             if sub.block_type == 0x3f {
                 out.extend_from_slice(comp);
             } else {
-                if let Err(e) = core.decode_subblock(&hdr, sub, comp, &mut out, &mut rep, &mut lz_state) {
+                if let Err(e) = core.decode_subblock(&hdr, sub, comp, &mut out, &mut rep, &mut lz_state, None) {
                     let end = out.len();
                     let mut diff_i = 0;
                     while diff_i < end - start && out[start + diff_i] == oracle[start + diff_i] {

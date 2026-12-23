@@ -1,10 +1,13 @@
+pub mod atrac9;
 pub mod brotli;
 pub mod brunsli;
 pub mod bsdiff;
 pub mod bzip2;
+pub mod bzip3;
 pub mod delta;
 pub mod dispack;
 pub mod exe;
+pub mod fmp4;
 pub mod four_by_four;
 pub mod fsb5;
 pub mod hdiff;
@@ -13,6 +16,7 @@ pub mod lolz;
 pub mod lz4;
 pub mod mm;
 pub mod mpz;
+pub mod msc;
 pub mod ppmd;
 pub mod preflate;
 pub mod reflate;
@@ -20,19 +24,24 @@ pub mod rep;
 pub mod rz;
 pub mod srep;
 pub mod srep_hash;
+mod tak;
 pub mod tor;
 pub mod vcdiff;
 pub mod xd3_secondary;
 pub mod xt09;
 pub mod xtool;
 
+pub use atrac9::{Atrac9Codec, decode_atrac9_stream};
+pub use bzip3::{Bzip3Codec, decode_bzip3_stream};
 pub use delta::DeltaCodec;
 pub use dispack::{DisPackCodec, dis_unfilter};
 pub use exe::{ExeCodec, x86_convert};
+pub use fmp4::{Fmp4Codec, decode_fmp4_stream};
 pub use four_by_four::{FourByFourCodec, parse_4x4_params};
 pub use lolz::{LolzCodec, LolzHeader, SubBlockHeader, decode_mtt1_chunk};
 pub use mm::{MmCodec, decode_mm_stream};
 pub use mpz::MpzCodec;
+pub use msc::{MscCodec, decode_msc_stream};
 pub use ppmd::{PpmdCodec, decode_ppmd_stream};
 
 pub use rep::{RepCodec, decode_rep_stream};
@@ -44,6 +53,9 @@ pub use xtool::{XTOOL_MAGIC, XToolCodec, decode_xtool_stream};
 
 pub mod precomp;
 pub use precomp::PrecompCodec;
+
+pub mod oodle;
+pub use oodle::DoodleCodec;
 
 pub mod oggre;
 pub mod packjpg;

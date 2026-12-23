@@ -3,3 +3,5 @@
 *.arc
 *.bin
 .DS_Store
+!crates/farc-core/src/codecs/brotli/dictionary.bin
+!crates/farc-core/tests/fixtures/**/*.bin

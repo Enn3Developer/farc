@@ -113,7 +113,12 @@ All built-in codecs are implemented in pure Rust (with `libz-sys` / `zstd` only 
 | `srep` | Future-LZ v3 (`m3f`/`m3yf`), IO-LZ v1/v2, Index-LZ v4 + disk spillover |
 | `rz` / `rzs` / `rzw` | Razor (2-way rANS, FSM, 14-bit adaptive CDFs) |
 | `lolz` / `magic2` / `magic2l` | LOLZ v22c4b (Core LZ, Literal Mixer, DXT1/3/5 & 2D image predictors, `mtt1` multithreading) |
-| `xtool` / `xtl` / `xt2*` / `xt3*` | XTool `XTL0` container + ZLib, Zstd, and pure-Rust **preflate** (with SIMD-accelerated match caches) |
+| `xtool` / `xtl` / `xt2*` / `xt3*` | XTool `XTL0` container + ZLib, Zstd, LZ4, AES, pure-Rust **Oodle** (Kraken levels 1/3/4/5, Mermaid level 6), and pure-Rust **preflate** (with SIMD-accelerated match caches) |
+| `doodle*m` / `doodle*k` | Oodle precompressor streams, recompressed with the pure-Rust Oodle encoder |
+| `bz3` / `bz3s` | bzip3 (BWT + LZP + context-mixing arithmetic coder) |
+| `atrac9` | ATRAC9 audio recompression (`A9SOL12!` streams) |
+| `fmp4` | H.264 recompression in MP4 files (progressive 8-bit 4:2:0 / monochrome CABAC) |
+| `msc` | MSC multimedia container (TAK audio packets) |
 | `xt` | Legacy XTool 0.9 `precomp` container + pure-Rust **reflate** (`hif2raw`) |
 
 Need an unsupported external compressor? Pass `--arc-ini ./arc.ini --plugin-dir ./plugins` (and optionally `--wine-bin wine` on Linux/macOS).
@@ -133,3 +138,5 @@ For roadmap and completed milestones, see **[TODO.md](TODO.md)**.
 ## License
 
 Dual-licensed under **MIT OR Apache-2.0**.
+
+The brotli decoder and its dictionary (`crates/farc-core/src/codecs/brotli`) derive from Google's brotli, which is available under the [MIT license](crates/farc-core/src/codecs/brotli/LICENSE).

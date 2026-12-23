@@ -579,7 +579,7 @@ pub(crate) mod tests {
             v >>= 7;
         }
         let more = u8::from(!groups.is_empty());
-        out.push(v as u8 | (tag << (8 - tag_bits)) | (more << (7 - tag_bits)));
+        out.push(v as u8 | tag.checked_shl(8 - tag_bits).unwrap_or(0) | (more << (7 - tag_bits)));
         while let Some(g) = groups.pop() {
             out.push(g | (u8::from(!groups.is_empty()) << 7));
         }
