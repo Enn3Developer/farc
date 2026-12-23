@@ -74,6 +74,13 @@
   - `precomp` / `pref` (precomp 0.4.8 PCF: deflate via preflate, JPG via packJPG or brunsli, parallel stream restore).
   - packJPG rewrite (~1.8× the C++ original), brunsli, brotli, bzip2, raw/zlib/gzip inflate.
   - LZ4 / LZ4HC / LZ4F compressors bit-exact per upstream version class (1.8.2–1.10.0) for XTool `lz4` restore.
+  - `bz3` / `bz3s`: bzip3 decoder written from the format.
+  - `atrac9`: rebuilds ATRAC9 superframes from separated fields, bit-exact with the original decoder.
+  - `fmp4`: H.264 CABAC recompression in MP4 files; headers parsed by `h264-reader`, own macroblock layer and CABAC encoder.
+  - `msc`: MSC multimedia container with a TAK 2.x decoder of its own (8/16/24-bit, up to 16 channels).
+  - Oodle encoder (Mermaid level 6, Kraken levels 1/3/4/5), bit-exact with `oo2core_7`, for `doodle*` and XTool `oodle` streams.
+  - XTool AES streams (`xt3pk`) with keys from the stream's resources.
+- [x] **LOLZ `ldmf`** long-distance matches in `mtt0` streams (no sample with actual matches tested yet).
 - [x] **LOLZ `mtt0`** single-thread streams and **`rzw`/`rzwb` length-framed blocks**.
 - [x] **Binary-patch post-processing** (`apply_installer_patches`, `--no-postprocess`): HDiffPatch (`HDIFF13`, `HDIFFSF20`, all compressors), VCDIFF/xdelta3 (LZMA, DJW, FGK secondary), BSDIFF40/BSDIFF43; patches found by signature, bases by metadata/checksum, Ogg→FSB5 base derivation, recursive FreeArc results. No installer parsing.
 - [x] **Parallel multi-volume extraction** (`-j/--jobs`) under a RAM budget; `--filter` patterns without `/` match the basename.
@@ -86,8 +93,9 @@
 - [ ] **Encrypted archives**: FreeArc header/block decryption (AES / Twofish / Serpent) via `--password`, `FARC_PASSWORD`, or stdin.
 
 ### Additional Codecs & Performance
-- [ ] **XTool Oodle (`ooz`) plugin**: optional Oodle/Kraken restorer for Oodle-heavy repacks.
-- [ ] **Legacy LOLZ modes**: `cm_mode != 0`, `ldmf`, `rolz_mode != 0`, and `media_mode 9..=13` (currently supported via `--arc-ini`).
+- [ ] **More Oodle encoders**: Selkie, Leviathan, Hydra, and other Kraken/Mermaid levels.
+- [ ] **Media recompressors**: `fmp4` with interlaced, PCM, CAVLC or 4:2:2+ video; `msc` packets for textures, bitmaps, MP3, OptimFROG and TAK 1.x; `atrac9` containers before `A9SOL12!`.
+- [ ] **Legacy LOLZ modes**: `cm_mode != 0`, `ldmf` with `mtt1`, `rolz_mode != 0`, and `media_mode 9..=13` (currently supported via `--arc-ini`).
 - [ ] **Optional high-speed LZMA1/LZMA2**: evaluate a `fast-lzma` feature flag (`liblzma` / `lzma-rust2`) for very large LZMA solid blocks.
 
 ### Ecosystem & Embeddings

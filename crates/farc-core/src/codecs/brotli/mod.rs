@@ -17,6 +17,8 @@ mod tables;
 
 use tables::*;
 
+/// Built-in dictionary of RFC 7932 (appendix A), CRC-32 `5136cb04`. From Google's brotli; the
+/// `LICENSE` file next to it has to be distributed along.
 static DICTIONARY: &[u8; DICT_SIZE] = include_bytes!("dictionary.bin");
 
 type Res<T> = Result<T, &'static str>;
@@ -926,6 +928,7 @@ mod tests {
     fn transforms_table_shape() {
         assert_eq!(NUM_TRANSFORMS, 121);
         assert_eq!(DICTIONARY.len(), 122_784);
+        assert_eq!(crc32fast::hash(DICTIONARY), 0x5136_cb04);
         // Transform 0 is the identity with empty prefix/suffix.
         assert_eq!(transform_word(b"time", 0), b"time");
         // Transform 4: uppercase first + " "; transform 9: uppercase first.

@@ -60,6 +60,7 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
           cp README.md AGENTS.md LICENSE-MIT LICENSE-APACHE dist/
+          cp crates/farc-core/src/codecs/brotli/LICENSE dist/LICENSE-brotli
           tar -czf "${{ matrix.archive }}" -C dist .
 
       - name: Package (Windows)
@@ -69,6 +70,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           Copy-Item README.md, AGENTS.md, LICENSE-MIT, LICENSE-APACHE dist/
+          Copy-Item crates/farc-core/src/codecs/brotli/LICENSE dist/LICENSE-brotli
           Compress-Archive -Path dist/* -DestinationPath "${{ matrix.archive }}"
 
       - name: Upload asset to GitHub Release

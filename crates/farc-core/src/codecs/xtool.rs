@@ -11,15 +11,22 @@
 //!   - **Preflate (`preflate`)**: exact deflate reconstruction by the pure-Rust preflate
 //!     reencoder in [`super::preflate`] (a port of the code behind XTool's `preflate_dll.dll`).
 //!   - **Zstd (`zstd`)**: exact `ZSTD_compress2` (`compressionLevel`, `windowLog`) via `zstd`.
+//!   - **Oodle (`kraken`, `mermaid`)**: exact recompression by the encoder port in
+//!     [`super::oodle`].
+//!   - **AES**: re-encryption with a key from the resource table.
 //! - Streams are restored by a worker pool across chunk boundaries; output order is preserved.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::mem::MaybeUninit;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+
+use aes::Aes256Enc;
+use aes::cipher::{BlockEncrypt, KeyInit};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind, LzmaCodec};
 use crate::codecs::SrepCodec;
+use crate::codecs::oodle::{self, OodleCompressor};
 use crate::error::{FarcError, Result};
 
 /// XTool `XTL0` stream magic (`0x304C5458` LE).
@@ -75,7 +82,7 @@ struct StreamHeader {
     kind: u8,
     old_size: i32,
     new_size: i32,
-    _resource: i32,
+    resource: i32,
     codec: u8,
     option: i32,
 }
@@ -88,7 +95,7 @@ impl StreamHeader {
             kind: b[0],
             old_size: i32::from_le_bytes(b[1..5].try_into().unwrap()),
             new_size: i32::from_le_bytes(b[5..9].try_into().unwrap()),
-            _resource: i32::from_le_bytes(b[9..13].try_into().unwrap()),
+            resource: i32::from_le_bytes(b[9..13].try_into().unwrap()),
             codec: b[13],
             option: i32::from_le_bytes(b[14..18].try_into().unwrap()),
         })
@@ -100,6 +107,8 @@ enum RestorerFamily {
     Zlib,
     Lz4,
     Zstd,
+    Oodle,
+    Aes,
     Unsupported(u8),
 }
 
@@ -114,11 +123,16 @@ fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
         m.contains("zlib") || m.contains("preflate") || m.contains("reflate") || m.contains("png");
     let has_zstd = m.contains("zstd");
     let has_lz4 = m.contains("lz4");
+    let has_oodle =
+        ["kraken", "mermaid", "selkie", "hydra", "leviathan"].iter().any(|name| m.contains(name));
 
     match codec_id {
         5 => {
             if has_zlib {
                 RestorerFamily::Zlib
+            } else if m.is_empty() {
+                // Some builds (`xt3pk`) leave the method out.
+                RestorerFamily::Aes
             } else {
                 RestorerFamily::Unsupported(codec_id)
             }
@@ -147,6 +161,8 @@ fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
         }
         8 if has_lz4 => RestorerFamily::Lz4,
         9 | 10 if has_zstd => RestorerFamily::Zstd,
+        10 if m.is_empty() => RestorerFamily::Oodle,
+        10 | 11 if has_oodle => RestorerFamily::Oodle,
         _ => RestorerFamily::Unsupported(codec_id),
     }
 }
@@ -408,7 +424,7 @@ fn restore_stream(
     input: &[u8],
     ext: Option<&[u8]>,
     sh: StreamHeader,
-    legacy_v05: bool,
+    ctx: &RestoreContext,
 ) -> Result<Vec<u8>> {
     let old_size = sh.old_size as usize;
     match family {
@@ -434,12 +450,84 @@ fn restore_stream(
                 other => Err(FarcError::UnsupportedCodec(format!("xtool:zlib_sub_{other}"))),
             }
         }
-        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, legacy_v05),
+        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, ctx.legacy_v05),
         RestorerFamily::Zstd => restore_zstd(input, old_size, sh.option),
+        RestorerFamily::Oodle => restore_oodle(input, ext, old_size, sh.option),
+        RestorerFamily::Aes => restore_aes(input, old_size, sh, ctx),
         RestorerFamily::Unsupported(id) => Err(FarcError::UnsupportedCodec(format!(
             "xtool:codec_id_{id}"
         ))),
     }
+}
+
+/// Exact Oodle recompression. `option` holds the compressor, level, and encoder settings.
+fn restore_oodle(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32) -> Result<Vec<u8>> {
+    let compressor = match get_bits(option, 0, 3) {
+        1 => OodleCompressor::Kraken,
+        2 => OodleCompressor::Mermaid,
+        3 => OodleCompressor::Selkie,
+        4 => OodleCompressor::Hydra,
+        5 => OodleCompressor::Leviathan,
+        other => return Err(FarcError::UnsupportedCodec(format!("xtool:oodle_sub_{other}"))),
+    };
+    let level = get_bits(option, 3, 4);
+    let tradeoff = get_bits(option, 8, 11);
+    // Bit 7 asks for checksums; the others are unknown except the last one.
+    if get_bits(option, 7, 1) != 0 || get_bits(option, 19, 12) != 0 {
+        return Err(FarcError::UnsupportedCodec(format!("xtool:oodle option {option:#x}")));
+    }
+    let coded = oodle::compress(compressor, level, tradeoff, input)?;
+    if get_bits(option, 31, 1) != 0 {
+        let patch = ext.ok_or(FarcError::UnexpectedEof("xtool oodle patch"))?;
+        return decode_xtool_patch(patch, &coded, old_size);
+    }
+    if coded.len() != old_size {
+        return Err(FarcError::CorruptedBlock {
+            offset: 0,
+            reason: format!("xtool oodle size mismatch: got {} expected {old_size}", coded.len()),
+        });
+    }
+    Ok(coded)
+}
+
+/// AES in ECB mode, with an incomplete block at the end XORed with the encrypted zero block.
+fn encrypt_aes_ecb(cipher: &Aes256Enc, data: &[u8]) -> Vec<u8> {
+    let whole = data.chunks_exact(16);
+    let mut pad = aes::Block::default();
+    cipher.encrypt_block(&mut pad);
+    let tail: Vec<u8> = whole.remainder().iter().zip(&pad).map(|(byte, pad)| byte ^ pad).collect();
+    let mut blocks: Vec<_> = whole.map(aes::Block::clone_from_slice).collect();
+    cipher.encrypt_blocks(&mut blocks);
+    let mut out = Vec::with_capacity(data.len());
+    blocks.iter().for_each(|block| out.extend_from_slice(block));
+    out.extend(tail);
+    out
+}
+
+/// Encrypt again with AES-256 and a key from the resource table.
+fn restore_aes(
+    input: &[u8],
+    old_size: usize,
+    sh: StreamHeader,
+    ctx: &RestoreContext,
+) -> Result<Vec<u8>> {
+    let corrupted = |reason: &str| FarcError::CorruptedBlock {
+        offset: 0,
+        reason: format!("xtool aes stream {reason}"),
+    };
+    if sh.option != 1 {
+        return Err(FarcError::UnsupportedCodec(format!("xtool:aes option {:#x}", sh.option)));
+    }
+    if input.len() != old_size {
+        return Err(corrupted("changes its size"));
+    }
+    let resources = ctx.resources.read().unwrap();
+    let key = usize::try_from(sh.resource).ok().and_then(|i| resources.get(i));
+    let cipher = key
+        .and_then(|key| Aes256Enc::new_from_slice(key).ok())
+        .ok_or_else(|| corrupted("without a valid key"))?;
+    drop(resources);
+    Ok(encrypt_aes_ecb(&cipher, input))
 }
 
 /// Apply an XTool Zstd prefix-dictionary diff patch (`common/Utils.pas::DecodePatch`).
@@ -550,7 +638,7 @@ fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, l
 
 /// Split a stream's block slice into (main, ext) and resolve nested XTool chunks, then restore it.
 /// Pure function of its inputs, so streams can be restored on any thread.
-fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool) -> Result<Vec<u8>> {
+fn restore_entry(ctx: &Arc<RestoreContext>, slice: &[u8], sh: StreamHeader) -> Result<Vec<u8>> {
     let raw_new_size = slice.len();
     let (mut main_bytes, mut ext_bytes): (&[u8], Option<&[u8]>) =
         if (sh.kind & EXTENDED_STREAM) != 0 {
@@ -569,24 +657,86 @@ fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool)
 
     let mut nested_out = Vec::new();
     if (sh.kind & NESTED_STREAM) != 0 {
-        let mut nested = XToolState::new(method.to_string(), -2, legacy_v05);
+        let mut nested = XToolState::new(Arc::clone(ctx), -2);
         nested.dec_chunk(&mut Cursor::new(main_bytes), &mut nested_out, 1)?;
-        let n_main = u32::from_le_bytes(nested_out[0..4].try_into().unwrap()) as usize;
-        main_bytes = &nested_out[4..4 + n_main];
-        let ext_off = 4 + n_main;
-        if ext_off + 4 <= nested_out.len() {
-            let n_ext =
-                u32::from_le_bytes(nested_out[ext_off..ext_off + 4].try_into().unwrap()) as usize;
-            ext_bytes = Some(&nested_out[ext_off + 4..ext_off + 4 + n_ext]);
+        let split = |data| -> Option<(&[u8], &[u8])> {
+            let (size, rest) = <[u8]>::split_first_chunk(data)?;
+            rest.split_at_checked(u32::from_le_bytes(*size) as usize)
+        };
+        const TRUNCATED: FarcError = FarcError::UnexpectedEof("xtool nested stream");
+        let (main, rest) = split(&nested_out).ok_or(TRUNCATED)?;
+        main_bytes = main;
+        if rest.len() >= 4 {
+            ext_bytes = Some(split(rest).ok_or(TRUNCATED)?.0);
         }
     }
 
-    let family = resolve_codec_family(sh.codec, method);
-    restore_stream(family, main_bytes, ext_bytes, sh, legacy_v05)
+    let family = resolve_codec_family(sh.codec, &ctx.method);
+    restore_stream(family, main_bytes, ext_bytes, sh, ctx)
+}
+
+/// What restoring a stream depends on besides the stream itself.
+struct RestoreContext {
+    method: String,
+    legacy_v05: bool,
+    /// Data the encoder stored out of band (e.g. cipher keys), addressed by index.
+    resources: RwLock<Vec<Vec<u8>>>,
+}
+
+impl RestoreContext {
+    /// Read a resource table; every chunk may add resources to those in the stream header.
+    fn load_resources(&self, r: &mut dyn Read) -> Result<()> {
+        let count = read_i32_le(r)?;
+        if !(0..=65_536).contains(&count) {
+            return Err(FarcError::CorruptedBlock {
+                offset: 0,
+                reason: format!("invalid XTool resource count: {count}"),
+            });
+        }
+        for _ in 0..count {
+            let name_len = read_u8(r)?;
+            let mut name = vec![0u8; name_len as usize];
+            r.read_exact(&mut name)?;
+            let size = u64::try_from(read_i32_le(r)?).map_err(|_| FarcError::CorruptedBlock {
+                offset: 0,
+                reason: "negative XTool resource size".to_string(),
+            })?;
+            let mut data = Vec::new();
+            if r.take(size).read_to_end(&mut data)? as u64 != size {
+                return Err(FarcError::UnexpectedEof("xtool resource"));
+            }
+            self.resources.write().unwrap().push(data);
+        }
+        Ok(())
+    }
+}
+
+/// Whether the data after the dedup table starts with an additional `i64`. What follows it is a
+/// resource count, a stream count, and the size of a block if there are streams.
+fn has_dd_mem_size(data: &[u8]) -> bool {
+    let i32_at = |at: usize| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let i64_at = |at: usize| i64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    if data.len() < 16 {
+        return false;
+    }
+    // No resources but streams, rather than a size that is a multiple of 4 GiB.
+    if i32_at(0) == 0 && i32_at(4) != 0 {
+        return false;
+    }
+    let is_plausible = (0..1 << 40).contains(&i64_at(0)) && (0..=65_536).contains(&i32_at(8));
+    if !is_plausible || i32_at(8) > 0 || data.len() < 24 {
+        return is_plausible;
+    }
+    match i32_at(12) {
+        -1 => true,
+        0 => i64_at(16) == 0,
+        1.. => (1..=1 << 32).contains(&i64_at(16)),
+        _ => false,
+    }
 }
 
 struct XToolState {
-    method: String,
+    ctx: Arc<RestoreContext>,
     store_dd: i32,
     legacy_v05: bool,
     dd_entries: Vec<(i32, i32)>,
@@ -596,11 +746,11 @@ struct XToolState {
 }
 
 impl XToolState {
-    fn new(method: String, store_dd: i32, legacy_v05: bool) -> Self {
+    fn new(ctx: Arc<RestoreContext>, store_dd: i32) -> Self {
         Self {
-            method,
+            legacy_v05: ctx.legacy_v05,
+            ctx,
             store_dd,
-            legacy_v05,
             dd_entries: Vec::new(),
             dd_index1: -1,
             dd_index2: 0,
@@ -608,37 +758,8 @@ impl XToolState {
         }
     }
 
-    fn load_resources(r: &mut dyn Read) -> Result<()> {
-        let count = read_i32_le(r)?;
-        if !(0..=65_536).contains(&count) {
-            return Err(FarcError::CorruptedBlock {
-                offset: 0,
-                reason: format!("invalid XTool resource count: {count}"),
-            });
-        }
-        let mut discard = [0u8; 8192];
-        for _ in 0..count {
-            let name_len = read_u8(r)? as usize;
-            r.read_exact(&mut discard[..name_len])?;
-            let sz = read_i32_le(r)?;
-            if sz < 0 {
-                return Err(FarcError::CorruptedBlock {
-                    offset: 0,
-                    reason: format!("negative XTool resource size: {sz}"),
-                });
-            }
-            let mut rem = sz as usize;
-            while rem > 0 {
-                let take = rem.min(discard.len());
-                r.read_exact(&mut discard[..take])?;
-                rem -= take;
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the depth-0 dedup table (when present) and return the reader for the chunk stream.
-    fn read_dd_table(&mut self, input: &mut dyn Read) -> Result<()> {
+    /// Read the depth-0 dedup table. Returns bytes that were read too far.
+    fn read_dd_table(&mut self, input: &mut dyn Read) -> Result<Vec<u8>> {
         let dd_count = read_u32_le(input)? as usize;
         if dd_count > 32_000_000 {
             return Err(FarcError::CorruptedBlock {
@@ -654,8 +775,17 @@ impl XToolState {
         }
         self.dd_index1 = -1;
         self.dd_index2 = 0;
-        let _dd_mem_size = read_i64_le(input)?;
-        Ok(())
+        // Most versions store the memory use of deduplication here.
+        if self.store_dd > 0 {
+            read_i64_le(input)?;
+            return Ok(Vec::new());
+        }
+        let mut peeked = Vec::new();
+        input.take(24).read_to_end(&mut peeked)?;
+        if has_dd_mem_size(&peeked) {
+            peeked.drain(..8);
+        }
+        Ok(peeked)
     }
 
     /// Sequential chunk decoder; used for nested streams (`depth > 0`).
@@ -694,7 +824,7 @@ impl XToolState {
                             "xtool duplicated stream inside nested chunk (depth {depth})"
                         )));
                     }
-                    let restored = restore_entry(&self.method, slice, sh, self.legacy_v05)?;
+                    let restored = restore_entry(&self.ctx, slice, sh)?;
                     output.write_all(&restored)?;
                     written += restored.len() as u64;
                 }
@@ -712,6 +842,7 @@ impl XToolState {
     /// Parallel top-level decoder: chunks are read ahead while a worker pool restores their
     /// streams (across chunk boundaries); the calling thread writes everything back in order.
     fn dec_top(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<u64> {
+        let mut peeked = Vec::new();
         if self.legacy_v05 {
             if self.store_dd != 0 {
                 let mut lguid = [0u8; 16];
@@ -733,8 +864,9 @@ impl XToolState {
                 self.dd_index2 = 0;
             }
         } else if self.store_dd > -2 {
-            self.read_dd_table(input)?;
+            peeked = self.read_dd_table(input)?;
         }
+        let input = &mut peeked.as_slice().chain(input);
 
         // If `!legacy_v05 && store_dd > 0`, the remainder of the stream is SREP-compressed.
         let mut srep_buf = Vec::new();
@@ -747,7 +879,7 @@ impl XToolState {
             input
         };
         if !self.legacy_v05 {
-            Self::load_resources(reader)?;
+            self.ctx.load_resources(reader)?;
         }
 
         let workers = std::env::var("FARC_XTOOL_THREADS")
@@ -756,14 +888,12 @@ impl XToolState {
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
             .clamp(1, 64);
         let queue = JobQueue::default();
-        let method = self.method.clone();
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let legacy_v05 = self.legacy_v05;
                 let q = &queue;
-                let m = &method;
-                scope.spawn(move || q.run_worker(m, legacy_v05));
+                let ctx = Arc::clone(&self.ctx);
+                scope.spawn(move || q.run_worker(&ctx));
             }
             let res = self.pump_chunks(reader, output, &queue);
             queue.shutdown();
@@ -796,7 +926,7 @@ impl XToolState {
             pending.push_back(chunk);
 
             if !self.legacy_v05 {
-                Self::load_resources(reader)?;
+                self.ctx.load_resources(reader)?;
             }
             stream_count = read_i32_le(reader)?;
 
@@ -970,7 +1100,7 @@ impl JobQueue {
         self.available.notify_all();
     }
 
-    fn run_worker(&self, method: &str, legacy_v05: bool) {
+    fn run_worker(&self, ctx: &Arc<RestoreContext>) {
         loop {
             let job = {
                 let mut st = self.state.lock().unwrap();
@@ -986,7 +1116,7 @@ impl JobQueue {
             };
             let entry = &job.chunk.entries[job.idx];
             let slice = &job.chunk.block[entry.range.clone()];
-            let res = restore_entry(method, slice, entry.header, legacy_v05);
+            let res = restore_entry(ctx, slice, entry.header);
             job.chunk.store_result(job.idx, res);
         }
     }
@@ -1025,14 +1155,15 @@ pub fn decode_xtool_stream(input: &mut dyn Read, output: &mut dyn Write) -> Resu
     input.read_exact(&mut method_bytes)?;
     let method = String::from_utf8_lossy(&method_bytes).into_owned();
 
-    XToolState::load_resources(input)?;
+    let ctx = RestoreContext { method, legacy_v05, resources: Default::default() };
+    ctx.load_resources(input)?;
     let (store_dd, compressed) = if legacy_v05 {
         (read_u8(input)? as i32, 0u8)
     } else {
         (read_i32_le(input)?, read_u8(input)?)
     };
 
-    let mut state = XToolState::new(method, store_dd, legacy_v05);
+    let mut state = XToolState::new(Arc::new(ctx), store_dd);
     match compressed {
         0 => state.dec_top(input, output),
         1 => {
@@ -1055,7 +1186,7 @@ impl CodecDecoder for XToolCodec {
         CodecInfo {
             name: "xtool".to_string(),
             kind: CodecKind::Native,
-            description: "Native Rust XTool (XTL0) precompressor decoder (zlib/preflate/zstd)"
+            description: "Native Rust XTool (XTL0) precompressor decoder (zlib/preflate/zstd/oodle/aes)"
                 .to_string(),
             available: true,
         }
@@ -1151,6 +1282,80 @@ pub(crate) mod tests {
         expected.extend_from_slice(b"TAIL");
         assert_eq!(written as usize, expected.len());
         assert_eq!(out, expected);
+    }
+
+    /// The whole block is the example of FIPS 197.
+    #[test]
+    fn aes_tail_is_combined_with_the_encrypted_zero_block() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let block: [u8; 16] = std::array::from_fn(|i| i as u8 * 0x11);
+        let encrypted = encrypt_aes_ecb(&Aes256Enc::new(&key.into()), &[&block[..], b"abc"].concat());
+        assert_eq!(
+            encrypted,
+            [
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, //
+                0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89, //
+                0x93, 0xf2, 0x63,
+            ]
+        );
+    }
+
+    /// Oodle inside AES as in `xt3pk`, with and without the size after the dedup table.
+    #[test]
+    fn restores_nested_aes_and_oodle_streams() {
+        fn header(kind: u8, old: usize, new: usize, resource: i32, codec: u8, option: i32) -> Vec<u8> {
+            let mut h = vec![kind];
+            for v in [old as i32, new as i32, resource] {
+                h.extend(v.to_le_bytes());
+            }
+            h.push(codec);
+            h.extend(option.to_le_bytes());
+            h
+        }
+        fn run(data: &[u8]) -> Vec<u8> {
+            [&(data.len() as u32).to_le_bytes(), data].concat()
+        }
+        /// Stream count, size of the block, headers, block, and data around the streams.
+        fn chunk(header: &[u8], block: &[u8], before: &[u8], after: &[u8]) -> Vec<u8> {
+            let size = (block.len() as i64).to_le_bytes();
+            [&1i32.to_le_bytes()[..], &size, header, block, &run(before), &run(after)].concat()
+        }
+
+        let plain = b"kraken stream ".repeat(100);
+        let coded = oodle::compress(OodleCompressor::Kraken, 5, 256, &plain).unwrap();
+        // The size of the main data comes before it. The last bytes are no complete AES block.
+        let content = [&coded[..], &[7; 37]].concat();
+        let size = (content.len() as u32).to_le_bytes();
+        let oodle_header = header(0, coded.len(), plain.len(), -1, 10, 0x10029);
+        let mut nested = chunk(&oodle_header, &plain, &size, &content[coded.len()..]);
+        nested.extend((-1i32).to_le_bytes());
+
+        let key = [0x5a; 32];
+        let cipher = Aes256Enc::new(&key.into());
+        let encrypted = encrypt_aes_ecb(&cipher, &content);
+        assert_ne!(encrypted.len() % 16, 0);
+        let expected = [b"<", &encrypted[..], b">"].concat();
+
+        let aes_header = header(NESTED_STREAM, content.len(), nested.len(), 0, 5, 1);
+        for dd_mem in [&[][..], &0i64.to_le_bytes(), &0x1234_5678i64.to_le_bytes()] {
+            let mut stream = XTOOL_MAGIC.to_vec();
+            stream.extend(2i32.to_le_bytes());
+            stream.push(0); // no method
+            stream.extend(1i32.to_le_bytes());
+            stream.extend(b"\x03key");
+            stream.extend(run(&key));
+            stream.extend((-1i32).to_le_bytes());
+            stream.push(0);
+            stream.extend(0u32.to_le_bytes());
+            stream.extend(dd_mem);
+            stream.extend(0i32.to_le_bytes());
+            stream.extend(chunk(&aes_header, &nested, b"<", b">"));
+            stream.extend(0i32.to_le_bytes());
+            stream.extend((-1i32).to_le_bytes());
+            let mut out = Vec::new();
+            decode_xtool_stream(&mut &stream[..], &mut out).unwrap();
+            assert!(out == expected, "dd_mem {dd_mem:?}");
+        }
     }
 
     #[test]

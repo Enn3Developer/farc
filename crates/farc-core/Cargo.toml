@@ -10,6 +10,8 @@ categories = ["compression", "encoding"]
 description = "Pure-Rust FreeArc (.arc / .bin) parser, streaming decompression pipeline, and native repack codecs (LOLZ, SREP, XTool/Preflate, Reflate, Razor)"
 
 [dependencies]
+aes = "0.8"
+h264-reader = "0.10"
 crc32fast.workspace = true
 libz-sys.workspace = true
 lzma-rs.workspace = true
